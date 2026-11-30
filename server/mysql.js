@@ -1,21 +1,51 @@
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { MessageChannel, Worker, receiveMessageOnPort } from 'node:worker_threads'
 
-const NAMES = ['MYSQL_HOST', 'MYSQL_USER', 'MYSQL_PASSWORD', 'MYSQL_DATABASE']
+const FILE_NAME = 'mysql.env'
+const NAMES = ['MYSQL_HOST', 'MYSQL_USER', 'MYSQL_PASSWORD', 'MYSQL_DATABASE', 'MYSQL_PORT']
 
-export function mysqlConfig(env = process.env) {
-  const missing = NAMES.filter((name) => env[name] == null)
+export function mysqlConfig(env = process.env, root = process.cwd()) {
+  const file = NAMES.some((name) => !isSet(env[name])) ? readMysqlEnv(root) : {}
+  const values = Object.fromEntries(NAMES.map((name) => [name, isSet(env[name]) ? env[name] : file[name]]))
+  const missing = NAMES.filter((name) => name !== 'MYSQL_PORT' && !isSet(values[name]))
   if (missing.length) {
-    throw new Error(`Set ${missing.join(', ')}. MYSQL_PORT defaults to 3306.`)
+    throw new Error(`Set ${missing.join(', ')} in the environment or in ${FILE_NAME}. MYSQL_PORT defaults to 3306.`)
   }
-  const port = env.MYSQL_PORT == null || env.MYSQL_PORT === '' ? 3306 : Number(env.MYSQL_PORT)
+  const port = !isSet(values.MYSQL_PORT) ? 3306 : Number(values.MYSQL_PORT)
   if (!Number.isInteger(port) || port <= 0) throw new Error('MYSQL_PORT must be a port number.')
   return {
-    host: env.MYSQL_HOST,
+    host: values.MYSQL_HOST,
     port,
-    user: env.MYSQL_USER,
-    password: env.MYSQL_PASSWORD,
-    database: env.MYSQL_DATABASE,
+    user: values.MYSQL_USER,
+    password: values.MYSQL_PASSWORD,
+    database: values.MYSQL_DATABASE,
   }
+}
+
+function isSet(value) {
+  return value != null && value !== ''
+}
+
+function readMysqlEnv(root) {
+  let text
+  try {
+    text = readFileSync(join(root, FILE_NAME), 'utf8')
+  } catch (error) {
+    if (error.code === 'ENOENT') return {}
+    throw error
+  }
+  const values = {}
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed || trimmed.startsWith('#')) continue
+    const split = trimmed.indexOf('=')
+    if (split === -1) continue
+    const key = trimmed.slice(0, split).trim()
+    if (!NAMES.includes(key)) continue
+    values[key] = trimmed.slice(split + 1).trim()
+  }
+  return values
 }
 
 export function openMysql(env = process.env) {

@@ -38,7 +38,17 @@ The host Node version can be 20.20.2.
 
 1. Create a MySQL database and a database user in cPanel.
 2. Open the Node.js app and set the startup file to `server/index.js`.
-3. Set `MYSQL_HOST`, `MYSQL_USER`, `MYSQL_PASSWORD`, `MYSQL_DATABASE`, and `MYSQL_PORT` on that app. On cPanel, `MYSQL_HOST` is usually `localhost`.
+3. Create `mysql.env` in the application root, next to `package.json`. cPanel skips environment values that contain underscores, so a database or user such as `ignitemp_dispatch` never reaches Node. One `KEY=value` per line, with no quotes:
+
+```
+MYSQL_HOST=localhost
+MYSQL_USER=the cPanel database user
+MYSQL_PASSWORD=the database password
+MYSQL_DATABASE=ignitemp_dispatch
+MYSQL_PORT=3306
+```
+
+A variable that is actually set in the environment wins over the same name in this file. The app starts without the file when those variables are already set. Do not commit `mysql.env`.
 4. Run `npm install` and `npm run build`.
 5. Restart the app. `npm run build` writes the pages the startup file serves. A later change that only touches `server/` needs a restart, not another build.
 
