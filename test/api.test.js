@@ -5,7 +5,11 @@ import { openDatabase } from '../server/db.js'
 import { addDays, zonedDate } from '../server/time.js'
 
 const db = openDatabase()
-const server = await startServer(db, 0)
+const server = startServer(db, 0)
+await new Promise((resolve, reject) => {
+  server.once('listening', resolve)
+  server.once('error', reject)
+})
 const base = `http://127.0.0.1:${server.address().port}`
 const today = zonedDate()
 

@@ -65,13 +65,12 @@ const TYPES = {
   '.json': 'application/json',
 }
 
-export function startServer(db, port = 0) {
+export function startServer(db, port = Number(process.env.PORT || 8787)) {
   const server = createServer((req, res) => {
     handle(db, req, res).catch((error) => sendError(res, error))
   })
-  return new Promise((resolve) => {
-    server.listen(port, '127.0.0.1', () => resolve(server))
-  })
+  server.listen(port)
+  return server
 }
 
 async function handle(db, req, res) {

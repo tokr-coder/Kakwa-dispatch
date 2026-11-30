@@ -40,7 +40,7 @@ The host Node version can be 20.20.2.
 2. Open the Node.js app and set the startup file to `server/index.js`.
 3. Set `MYSQL_HOST`, `MYSQL_USER`, `MYSQL_PASSWORD`, `MYSQL_DATABASE`, and `MYSQL_PORT` on that app. On cPanel, `MYSQL_HOST` is usually `localhost`.
 4. Run `npm install` and `npm run build`.
-5. Restart the app. `npm run build` writes the pages the startup file serves.
+5. Restart the app. `npm run build` writes the pages the startup file serves. A later change that only touches `server/` needs a restart, not another build.
 
 ## Sample accounts
 
