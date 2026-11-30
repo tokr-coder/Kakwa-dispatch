@@ -1207,11 +1207,15 @@ window.addEventListener('hashchange', () => {
   draw()
 })
 
-const me = await api('/api/me')
-if (me.status === 200) {
-  state.me = me.payload.user
-  state.date = me.payload.today
+async function restoreSession() {
+  const me = await api('/api/me')
+  if (me.status === 200) {
+    state.me = me.payload.user
+    state.date = me.payload.today
+  }
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {})
+  if (!location.hash) location.hash = state.me ? (state.me.role === 'dispatcher' ? '#/home' : '#/operator') : '#/signin'
+  draw()
 }
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {})
-if (!location.hash) location.hash = state.me ? (state.me.role === 'dispatcher' ? '#/home' : '#/operator') : '#/signin'
-draw()
+
+restoreSession()
