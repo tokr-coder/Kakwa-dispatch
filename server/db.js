@@ -232,6 +232,8 @@ function migrate(db) {
      WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'sites' AND COLUMN_NAME = 'client_id'`,
   ).get()
   if (clientColumn?.nullable === 'NO') db.exec('ALTER TABLE sites MODIFY client_id VARCHAR(64) NULL')
+  db.prepare(`UPDATE stops SET site_id = from_site_id, from_site_id = NULL
+    WHERE workflow = 'hauling' AND from_site_id IS NOT NULL`).run()
   const installed = db.prepare('SELECT COUNT(*) AS total FROM users').get()
   if (Number(installed.total) > 0 && !db.prepare('SELECT `value` FROM settings WHERE `key` = ?').get('job_edge_notify')) {
     db.prepare('INSERT INTO settings (`key`, `value`) VALUES (?, ?)').run('job_edge_notify', 'silent')
@@ -350,7 +352,7 @@ function seed(db) {
   insertStop.run('stop-prev-3', 'pushing', 'site-pinnacle', null, 3, parseTime('07:00'), parseTime('09:30'), null, null, null, null)
   insertStop.run('stop-prev-4', 'sanding', 'site-northgate', null, 1, parseTime('05:15'), parseTime('05:40'), null, null, null, null)
   insertStop.run('stop-prev-5', 'sanding', 'site-pinnacle', null, 2, parseTime('07:15'), parseTime('07:45'), null, null, null, null)
-  insertStop.run('stop-prev-6', 'hauling', 'site-lakeland', 'site-northgate', 1, parseTime('10:00'), parseTime('11:05'), null, 25, 20, 20)
+  insertStop.run('stop-prev-6', 'hauling', 'site-northgate', null, 1, parseTime('10:00'), parseTime('11:05'), null, 25, 20, 20)
   const insertCrew = db.prepare('INSERT INTO crew (id, stop_id, operator_id, machine_id, sort_order) VALUES (?, ?, ?, NULL, ?)')
   insertCrew.run('crew-prev-1', 'stop-prev-1', 'op-1', 1)
   insertCrew.run('crew-prev-2', 'stop-prev-2', 'op-1', 1)

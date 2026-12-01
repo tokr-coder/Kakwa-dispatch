@@ -264,11 +264,11 @@ async function planView(workflow) {
   return screen({
     kicker: info.label,
     title: planName(),
-    lede: workflow === 'hauling' ? 'Hauls are timed moves, with travel and load buffers.' : workflow === 'sanding' ? 'The sander can cover more than one site at a time.' : 'Overlapping windows run together when the crew is free.',
+    lede: workflow === 'hauling' ? 'Snow is hauled away from the site. Travel and load time the stop.' : workflow === 'sanding' ? 'The sander can cover more than one site at a time.' : 'Overlapping windows run together when the crew is free.',
     back: '#/home',
     body: `${planTools(workflow, plan)}
       ${stops.length ? `<ol class="steps">${stops.map((stop, index) => card(stop, index, stops.length, plan.settings.machineAssignment)).join('')}</ol>` : '<p class="empty">Nothing on this plan yet.</p>'}
-      <a class="primary" href="#/wizard/${workflow}/${workflow === 'hauling' ? 'from' : 'site'}">Add</a>`,
+      <a class="primary" href="#/wizard/${workflow}/site">Add</a>`,
   })
 }
 
@@ -277,7 +277,7 @@ function crewList(crew, assigning) {
 }
 
 function card(stop, index, total, assigning) {
-  const title = stop.workflow === 'hauling' ? `${stop.fromSiteName} to ${stop.siteName}` : stop.siteName
+  const title = stop.siteName
   return `<li class="card">
     <p class="kicker">${esc(stop.status)}</p>
     <h2>${esc(title)}</h2>
@@ -357,8 +357,7 @@ async function planningStop(stop, plan) {
         <p class="kicker">This step</p>
         <p>Start ${esc(stop.windowStart)}</p>
         <p>End ${esc(stop.windowEnd)}</p>
-        ${stop.workflow === 'hauling' ? `<label class="field"><span>Leaves from</span><select name="fromSiteId">${catalog.sites.map((item) => `<option value="${item.id}" ${form.fromSiteId === item.id ? 'selected' : ''}>${esc(item.name)}</option>`).join('')}</select></label>
-          <label class="field"><span>Load buffer, minutes</span><input name="loadMinutes" type="number" min="0" required value="${esc(form.loadMinutes)}"></label>
+        ${stop.workflow === 'hauling' ? `<label class="field"><span>Load buffer, minutes</span><input name="loadMinutes" type="number" min="0" required value="${esc(form.loadMinutes)}"></label>
           <label class="field"><span>Travel, minutes</span><input name="travelMinutes" type="number" min="0" required value="${esc(form.travelMinutes)}"></label>
           <label class="field"><span>Unload buffer, minutes</span><input name="unloadMinutes" type="number" min="0" required value="${esc(form.unloadMinutes)}"></label>` : stop.workflow === 'pushing' ? `<label class="field"><span>Leave for the next site at</span><input name="planRelease" type="time" value="${esc(form.planRelease)}"></label>` : ''}
         <p class="kicker">Crew</p>
@@ -431,7 +430,11 @@ async function wizardView(workflow, step) {
     go(`#/wizard/${workflow}/confirm`)
     return ''
   }
-  if (step === 'site' || step === 'from' || step === 'to') return pickSite(workflow, step)
+  if (workflow === 'hauling' && (step === 'from' || step === 'to')) {
+    go('#/wizard/hauling/site')
+    return ''
+  }
+  if (step === 'site') return pickSite(workflow, step)
   if (step === 'window') return windowStep()
   if (step === 'times') return haulTimes()
   if (step === 'operators') return operatorStep(workflow)
@@ -441,11 +444,11 @@ async function wizardView(workflow, step) {
 }
 
 function pickSite(workflow, step) {
-  const sites = state.catalog.sites.filter((site) => (step === 'from' ? true : offers(site, workflow)))
+  const sites = state.catalog.sites.filter((site) => offers(site, workflow))
   const taken = new Set((state.plan?.stops || []).filter((stop) => stop.workflow === workflow).map((stop) => stop.siteId))
   return screen({
     kicker: serviceName(workflow),
-    title: step === 'from' ? 'Where does the truck leave?' : step === 'to' ? 'Which site is the haul for?' : 'Which site is next?',
+    title: workflow === 'hauling' ? 'Which site is the snow leaving?' : 'Which site is next?',
     back: `#/plan/${workflow}`,
     body: `<div class="stack">${sites.map((site) => {
       const disabled = step !== 'from' && workflow !== 'hauling' && taken.has(site.id)
@@ -482,7 +485,7 @@ function haulTimes() {
   return screen({
     kicker: 'Haul',
     title: 'Times and buffers',
-    back: '#/wizard/hauling/to',
+    back: '#/wizard/hauling/site',
     body: `<p>Start <span data-step-start>${esc(placed?.start || '')}</span></p>
       <p>End <span data-step-end>${esc(placed?.end || '')}</span></p>
       <form class="stack" data-form="haul-times">
@@ -552,7 +555,6 @@ function machineStep(workflow) {
 function confirmStep(workflow) {
   const draft = state.draft
   const site = siteById(draft.siteId)
-  const from = siteById(draft.fromSiteId)
   const people = draft.operatorIds.map((id) => {
     const person = state.catalog.operators.find((item) => item.id === id)
     const machine = state.catalog.machines.find((item) => item.id === draft.machines[id])
@@ -561,7 +563,7 @@ function confirmStep(workflow) {
   return screen({
     kicker: 'Confirm',
     title: site?.name || 'Confirm',
-    lede: `${draft.windowStart}–${draft.windowEnd}${workflow === 'hauling' ? `. From ${from?.name || ''}` : ''}`,
+    lede: `${draft.windowStart}–${draft.windowEnd}`,
     back: `#/wizard/${workflow}/${state.catalog.settings.machineAssignment ? 'machine' : 'operators'}`,
     body: `<div class="card"><p>${esc(people)}</p>${draft.releaseAt ? `<p>Leave at ${esc(draft.releaseAt)}</p>` : ''}${pairingText(draft.operatorIds) ? `<p class="banner">${esc(pairingText(draft.operatorIds))}</p>` : ''}</div>
       <button class="primary" type="button" data-act="save-stop">Add to the plan</button>`,
@@ -900,7 +902,7 @@ async function operatorHome() {
     body: `${shiftBar()}
       <div class="plan-viewport">
         <div class="plan-pane ${state.slideFrom}">
-          ${plan.stops.map((stop) => `<a class="tap" href="#/operator/stop/${stop.id}"><span class="tap-title">${esc(stop.workflow === 'hauling' && stop.fromSiteName ? `${stop.fromSiteName} to ${stop.siteName}` : stop.siteName)}</span><span class="muted">${esc(stop.windowLabel)} · ${esc(stop.status)}</span></a>`).join('') || '<p class="empty">Nothing assigned.</p>'}
+          ${plan.stops.map((stop) => `<a class="tap" href="#/operator/stop/${stop.id}"><span class="tap-title">${esc(stop.siteName)}</span><span class="muted">${esc(stop.windowLabel)} · ${esc(stop.status)}</span></a>`).join('') || '<p class="empty">Nothing assigned.</p>'}
           <form class="stack" data-form="weather">
             <label class="field"><span>Day's weather</span><input name="note" value="${esc(plan.day?.weatherNote || '')}"></label>
             <button class="primary" type="submit">Save weather</button>
@@ -1151,14 +1153,10 @@ const actions = {
     go(`#/plan/${result.payload.workflow}`, 'New go logged. It was not sent to a phone.')
   },
   'pick-site'(button) {
-    if (button.dataset.step === 'from') {
-      state.draft.fromSiteId = button.dataset.id
-      go('#/wizard/hauling/to')
-      return
-    }
     state.draft.siteId = button.dataset.id
+    state.draft.fromSiteId = ''
     const site = siteById(button.dataset.id)
-    if (button.dataset.step === 'to') {
+    if (state.draft.workflow === 'hauling') {
       go('#/wizard/hauling/times')
       return
     }
@@ -1350,7 +1348,6 @@ const actions = {
         windowStart: data.planStart,
         windowEnd: data.planEnd,
         releaseAt: data.planRelease || '',
-        fromSiteId: data.fromSiteId,
         travelMinutes: Number(data.travelMinutes),
         loadMinutes: Number(data.loadMinutes),
         unloadMinutes: Number(data.unloadMinutes),

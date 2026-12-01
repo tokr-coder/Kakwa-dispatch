@@ -371,10 +371,7 @@ export function createStop(db, input) {
   let travel = null
   let load = null
   let unload = null
-  let fromSite = null
   if (workflow.id === 'hauling') {
-    fromSite = db.prepare('SELECT * FROM sites WHERE id = ?').get(input.fromSiteId)
-    if (!fromSite) throw new HttpError(400, 'Pick the site the truck leaves.')
     travel = Number(input.travelMinutes)
     load = Number(input.loadMinutes)
     unload = Number(input.unloadMinutes)
@@ -410,7 +407,7 @@ export function createStop(db, input) {
     db.prepare(`INSERT INTO stops
       (id, day_id, workflow, site_id, from_site_id, sort_order, window_start, window_end, release_at, status, travel_minutes, load_minutes, unload_minutes, overrun_minutes)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'planned', ?, ?, ?, 0)`).run(
-      stopId, day.id, workflow.id, site.id, fromSite?.id || null, sort, start, start + duration, releaseAt, travel, load, unload,
+      stopId, day.id, workflow.id, site.id, null, sort, start, start + duration, releaseAt, travel, load, unload,
     )
     operatorIds.forEach((operatorId, index) => {
       const operator = db.prepare('SELECT * FROM operators WHERE id = ? AND active = 1').get(operatorId)
@@ -444,12 +441,9 @@ export function updateStop(db, id, input) {
   let travel = existing.travel_minutes
   let load = existing.load_minutes
   let unload = existing.unload_minutes
-  let fromSiteId = existing.from_site_id
+  let fromSiteId = null
   let duration = knownDuration(existing.workflow, site)
   if (workflow.id === 'hauling') {
-    const fromSite = db.prepare('SELECT * FROM sites WHERE id = ? AND active = 1').get(input.fromSiteId || existing.from_site_id)
-    if (!fromSite) throw new HttpError(400, 'Pick the site the truck leaves.')
-    fromSiteId = fromSite.id
     travel = Number(input.travelMinutes)
     load = Number(input.loadMinutes)
     unload = Number(input.unloadMinutes)
@@ -757,7 +751,7 @@ export function switchSite(db, { stopId, operatorId, siteId, windowStart, reason
     db.prepare(`INSERT INTO stops
       (id, day_id, workflow, site_id, from_site_id, sort_order, window_start, window_end, status, overrun_minutes)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'go', 0)`).run(
-      newId, stop.day_id, stop.workflow, site.id, stop.workflow === 'hauling' ? stop.site_id : null,
+      newId, stop.day_id, stop.workflow, site.id, null,
       99, start, start + duration,
     )
     db.prepare('INSERT INTO crew (id, stop_id, operator_id, machine_id, sort_order) VALUES (?, ?, ?, ?, 1)').run(

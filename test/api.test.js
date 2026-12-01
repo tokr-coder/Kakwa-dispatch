@@ -373,3 +373,24 @@ test('copy offers only the last five dates that have stops for that plan', async
   assert.deepEqual(copied.payload.stops.filter((stop) => stop.workflow === 'pushing').map((stop) => stop.siteId), ['site-northgate'])
   assert.deepEqual(copied.payload.stops.filter((stop) => stop.workflow === 'sanding').map((stop) => stop.siteId), ['site-horizon'])
 })
+
+test('a haul is the site the snow leaves, with no dump site', async () => {
+  const api = client()
+  await api('/api/auth/login', { method: 'POST', body: { email: 'dispatcher@kakwa.example', password: 'spruce-day-shift' } })
+  const date = addDays(today, 31)
+  const added = await api('/api/stops', { method: 'POST', body: {
+    date, workflow: 'hauling', siteId: 'site-northgate',
+    travelMinutes: 25, loadMinutes: 20, unloadMinutes: 20, operatorIds: ['op-2'],
+  } })
+  assert.equal(added.status, 200, added.payload.error)
+  assert.equal(added.payload.stop.siteId, 'site-northgate')
+  assert.equal(added.payload.stop.fromSiteId, '')
+  assert.equal(added.payload.stop.windowStart, '05:00')
+  assert.equal(added.payload.stop.windowEnd, '06:05')
+  const saved = await api('/api/stops/' + added.payload.stop.id, { method: 'PATCH', body: {
+    travelMinutes: 30, loadMinutes: 20, unloadMinutes: 20, operatorIds: ['op-2'],
+  } })
+  assert.equal(saved.status, 200, saved.payload.error)
+  assert.equal(saved.payload.stop.fromSiteId, '')
+  assert.equal(saved.payload.stop.windowEnd, '06:10')
+})
