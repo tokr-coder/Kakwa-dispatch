@@ -103,12 +103,13 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS days (
   id VARCHAR(64) NOT NULL,
   work_date VARCHAR(10) NOT NULL,
+  shift VARCHAR(16) NOT NULL DEFAULT 'morning',
   weather_note TEXT,
   snow_inches DOUBLE,
   trigger_at VARCHAR(40),
   trigger_result VARCHAR(16),
   PRIMARY KEY (id),
-  UNIQUE KEY days_work_date (work_date)
+  UNIQUE KEY days_work_shift (work_date, shift)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
   `CREATE TABLE IF NOT EXISTS stops (
   id VARCHAR(64) NOT NULL,
@@ -193,12 +194,29 @@ export function openDatabase() {
   const db = openMysql()
   try {
     for (const statement of SCHEMA) db.exec(statement)
+    migrate(db)
     seed(db)
   } catch (error) {
     db.close()
     throw error
   }
   return db
+}
+
+function migrate(db) {
+  const columns = db.prepare(
+    `SELECT COLUMN_NAME AS name FROM information_schema.COLUMNS
+     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'days'`,
+  ).all().map((row) => row.name)
+  if (!columns.includes('shift')) {
+    db.exec(`ALTER TABLE days ADD COLUMN shift VARCHAR(16) NOT NULL DEFAULT 'morning'`)
+    db.exec('ALTER TABLE days DROP INDEX days_work_date')
+    db.exec('ALTER TABLE days ADD UNIQUE KEY days_work_shift (work_date, shift)')
+  }
+  const installed = db.prepare('SELECT COUNT(*) AS total FROM users').get()
+  if (Number(installed.total) > 0 && !db.prepare('SELECT `value` FROM settings WHERE `key` = ?').get('job_edge_notify')) {
+    db.prepare('INSERT INTO settings (`key`, `value`) VALUES (?, ?)').run('job_edge_notify', 'silent')
+  }
 }
 
 function seed(db) {
@@ -211,6 +229,7 @@ function seed(db) {
     snow_threshold_inches: '2',
     vapid_public: keys.publicKey,
     vapid_private: keys.privateKey,
+    job_edge_notify: 'silent',
   }
   const putSetting = db.prepare('INSERT INTO settings (`key`, `value`) VALUES (?, ?)')
   for (const [key, value] of Object.entries(settings)) putSetting.run(key, value)
@@ -293,7 +312,7 @@ function seed(db) {
 
   const today = zonedDate()
   const previous = addDays(today, -1)
-  db.prepare('INSERT INTO days (id, work_date) VALUES (?, ?)').run('day-previous', previous)
+  db.prepare('INSERT INTO days (id, work_date, shift) VALUES (?, ?, ?)').run('day-previous', previous, 'morning')
   const insertStop = db.prepare(`INSERT INTO stops
     (id, day_id, workflow, site_id, from_site_id, sort_order, window_start, window_end, release_at, status, travel_minutes, load_minutes, unload_minutes, overrun_minutes)
     VALUES (?, 'day-previous', ?, ?, ?, ?, ?, ?, ?, 'planned', ?, ?, ?, 0)`)

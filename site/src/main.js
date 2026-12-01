@@ -4,6 +4,9 @@ import { startAuthentication, startRegistration } from '@simplewebauthn/browser'
 const state = {
   me: null,
   date: '',
+  shift: 'morning',
+  slideFrom: '',
+  shifting: false,
   error: '',
   notice: '',
   draft: null,
@@ -52,11 +55,14 @@ function pathOf() {
 }
 
 function screen({ kicker, title, lede, back, body }) {
+  const heading = title || kicker || lede
+    ? `<div class="screen-h">${kicker ? `<p class="kicker">${esc(kicker)}</p>` : ''}${title ? `<h1>${esc(title)}</h1>` : ''}${lede ? `<p>${esc(lede)}</p>` : ''}</div>`
+    : ''
   return `${state.error ? `<p class="banner" role="alert">${esc(state.error)}</p>` : ''}
     ${state.notice ? `<p class="ok">${esc(state.notice)}</p>` : ''}
     <section class="screen">
       ${back ? `<button type="button" class="back" data-go="${esc(back)}">Back</button>` : ''}
-      <div class="screen-h">${kicker ? `<p class="kicker">${esc(kicker)}</p>` : ''}<h1>${esc(title)}</h1>${lede ? `<p>${esc(lede)}</p>` : ''}</div>
+      ${heading}
       ${body}
     </section>`
 }
@@ -75,8 +81,15 @@ async function ensureCatalog() {
 }
 
 async function loadPlan() {
-  if (!state.plan || state.plan.date !== state.date) state.plan = (await api('/api/plan?date=' + state.date)).payload
+  if (!state.plan || state.plan.date !== state.date || state.plan.shift !== state.shift) {
+    state.plan = (await api(`/api/plan?date=${state.date}&shift=${state.shift}`)).payload
+  }
   return state.plan
+}
+
+function shiftQuery(path) {
+  const join = path.includes('?') ? '&' : '?'
+  return `${path}${join}shift=${state.shift}`
 }
 
 function siteById(id) {
@@ -84,6 +97,8 @@ function siteById(id) {
 }
 
 async function draw() {
+  document.body.classList.toggle('signed-in', Boolean(state.me))
+  renderMenu()
   const { path } = pathOf()
   if (!state.me && path !== '/signin' && path !== '/recover') {
     location.hash = '#/signin'
@@ -108,6 +123,7 @@ async function render(path) {
   if (path === '/trigger') return trigger()
   if (path === '/outbox') return outbox()
   if (path === '/tickets') return tickets()
+  if (path === '/export') return exportScreen()
   if (path === '/setup') return setupHome()
   if (path === '/setup/units') return unitsScreen()
   if (path === '/setup/machines') return machineList()
@@ -132,13 +148,13 @@ async function render(path) {
   const detail = path.match(/^\/stop\/([^/]+)$/)
   if (detail) return stopDetail(detail[1])
   if (path === '/operator') return operatorHome()
+  if (path === '/operator/preference') return screen({ title: 'Settings', back: '#/setup/units', body: '<p class="muted">Job start and end is set for the whole crew on the Settings page.</p>' })
   const job = path.match(/^\/operator\/stop\/([^/]+)$/)
   if (job) return operatorStop(job[1])
   const meter = path.match(/^\/operator\/meter\/([^/]+)$/)
   if (meter) return meterScreen(meter[1])
   const swap = path.match(/^\/operator\/breakdown\/([^/]+)$/)
   if (swap) return breakdownScreen(swap[1])
-  if (path === '/operator/preference') return preferenceScreen()
   return screen({ title: 'Not found', back: '#/home', body: '' })
 }
 
@@ -175,26 +191,28 @@ function recover() {
   })
 }
 
+function shiftBar() {
+  return `<div class="shift-tabs" role="tablist">
+      <button type="button" class="shift-tab ${state.shift === 'morning' ? 'is-on' : ''}" role="tab" aria-selected="${state.shift === 'morning'}" data-act="set-shift" data-shift="morning">Morning Shift</button>
+      <button type="button" class="shift-tab ${state.shift === 'night' ? 'is-on' : ''}" role="tab" aria-selected="${state.shift === 'night'}" data-act="set-shift" data-shift="night">Night Shift</button>
+    </div>
+    <label class="date-chip"><span>Date</span><input type="date" value="${esc(state.date)}" data-act="pick-date"></label>`
+}
+
 async function home() {
   const plan = await loadPlan()
   const counts = Object.fromEntries(plan.workflows.map((item) => [item.id, plan.stops.filter((stop) => stop.workflow === item.id).length]))
   return screen({
-    kicker: state.date,
-    title: "Today's plan",
-    lede: 'Build the day before anyone rolls out.',
-    body: `<div class="row">
-        <button class="back" type="button" data-act="shift-date" data-days="-1">Earlier day</button>
-        <button class="back" type="button" data-act="shift-date" data-days="1">Later day</button>
-      </div>
-      ${plan.hasPrevious && !plan.stops.length ? '<button class="tap" type="button" data-act="copy-plan"><span class="tap-title">Start from last storm</span><span class="muted">Copy the previous plan, then adjust it.</span></button>' : ''}
-      <div class="stack">
-        ${plan.workflows.filter((item) => item.phase === 'snow').map((item) => `<a class="tap" href="#/plan/${item.id}"><span class="tap-title">${esc(item.label)}</span><span class="muted">${counts[item.id] || 0} on the plan</span></a>`).join('')}
-        <a class="tap" href="#/trigger"><span class="tap-title">Pull the trigger</span><span class="muted">${plan.day?.triggerResult === 'go' ? 'Already a go' : 'Go or no-go'}</span></a>
-        <a class="tap" href="#/outbox"><span class="tap-title">Messages</span><span class="muted">Simulated texts and pushes. Nothing is delivered.</span></a>
-        <a class="tap" href="#/tickets"><span class="tap-title">Tickets and export</span></a>
-        <a class="tap" href="#/setup"><span class="tap-title">Setup</span></a>
-        <a class="tap" href="#/operator"><span class="tap-title">Work a site</span><span class="muted">Step into the operator view.</span></a>
-        <a class="tap" href="#/account"><span class="tap-title">Account</span></a>
+    body: `${shiftBar()}
+      <a class="trigger" href="#/trigger">Pull the Trigger</a>
+      <div class="plan-viewport">
+        <div class="plan-pane ${state.slideFrom}">
+          <div class="screen-h"><h1>Today's Plan</h1></div>
+          ${plan.hasPrevious && !plan.stops.length ? '<button class="tap" type="button" data-act="copy-plan"><span class="tap-title">Start from last storm</span><span class="muted">Copy the previous plan, then adjust it.</span></button>' : ''}
+          <div class="stack">
+            ${plan.workflows.filter((item) => item.phase === 'snow').map((item) => `<a class="tap" href="#/plan/${item.id}"><span class="tap-title">${esc(item.label)}</span><span class="muted">${counts[item.id] || 0} on the plan</span></a>`).join('')}
+          </div>
+        </div>
       </div>`,
   })
 }
@@ -336,7 +354,7 @@ function haulTimes() {
 
 async function operatorStep(workflow) {
   const draft = state.draft
-  const result = await api(`/api/choices?date=${state.date}&workflow=${workflow}&start=${draft.windowStart}&end=${draft.windowEnd}&release=${draft.releaseAt || ''}`)
+  const result = await api(shiftQuery(`/api/choices?date=${state.date}&workflow=${workflow}&start=${draft.windowStart}&end=${draft.windowEnd}&release=${draft.releaseAt || ''}`))
   if (result.status !== 200) return screen({ title: 'Operators', back: `#/plan/${workflow}`, body: `<p class="banner">${esc(result.payload.error)}</p>` })
   state.choices = result.payload
   const taken = new Set(result.payload.operators.filter((person) => person.state === 'taken').map((person) => person.id))
@@ -380,7 +398,7 @@ function machineStep(workflow) {
       <button type="button" class="tap ${draft.machines[operatorId] ? '' : 'is-on'}" data-act="pick-machine" data-id=""><span class="tap-title">No machine</span></button>
       ${machines.map((machine) => `<button type="button" class="tap ${draft.machines[operatorId] === machine.id ? 'is-on' : ''}" data-act="pick-machine" data-id="${machine.id}" ${machine.state === 'taken' ? 'disabled' : ''}>
         <span class="tap-title">${esc(machine.code)} · ${esc(machine.implement)}</span>
-        ${person?.usualMachineId === machine.id ? '<span class="muted">Usual machine</span>' : ''}
+        ${person?.usualMachineId === machine.id ? '<span class="muted">Preferred machine</span>' : ''}
         ${machine.state === 'taken' ? `<span class="muted">On ${esc(machine.where)} in this window</span>` : ''}
         ${machine.state === 'coming' ? `<span class="muted">Coming from ${esc(machine.where)}</span>` : ''}
       </button>`).join('')}
@@ -424,7 +442,7 @@ async function trigger() {
 }
 
 async function outbox() {
-  const result = await api('/api/messages?date=' + state.date)
+  const result = await api(shiftQuery('/api/messages?date=' + state.date))
   const messages = result.payload.messages || []
   return screen({
     kicker: 'Outbox',
@@ -436,7 +454,7 @@ async function outbox() {
 }
 
 async function tickets() {
-  const result = await api('/api/tickets?date=' + state.date)
+  const result = await api(shiftQuery('/api/tickets?date=' + state.date))
   const rows = result.payload.tickets || []
   return screen({
     kicker: 'Records',
@@ -444,7 +462,17 @@ async function tickets() {
     lede: 'Two loaders on one site are one occurrence. Nothing is sent on its own.',
     back: '#/home',
     body: `${rows.map((ticket) => `<article class="card"><h2>${esc(ticket.siteName)}</h2><p>${esc(serviceName(ticket.workflow))} · ${esc(ticket.hours)} h</p><p class="muted">${esc(ticket.billingNote)}</p><p>${esc(ticket.operators.join(', '))}</p></article>`).join('') || '<p class="empty">No tickets yet.</p>'}
-      <button class="primary" type="button" data-act="download" data-path="/api/export/dispatcher?date=${state.date}" data-file="dispatcher-export.csv">Dispatcher export</button>`,
+      <button class="primary" type="button" data-act="download" data-path="${shiftQuery(`/api/export/dispatcher?date=${state.date}`)}" data-file="dispatcher-export.csv">Dispatcher export</button>`,
+  })
+}
+
+function exportScreen() {
+  return screen({
+    kicker: 'Records',
+    title: 'Export',
+    back: '#/home',
+    body: `<button class="primary" type="button" data-act="download" data-path="${shiftQuery(`/api/export/dispatcher?date=${state.date}`)}" data-file="dispatcher-export.csv">Dispatcher export</button>
+      <p class="muted">Client exports stay on each client. They leave out meters, operators, and machines.</p>`,
   })
 }
 
@@ -453,13 +481,12 @@ async function setupHome() {
   return screen({
     kicker: 'Setup',
     title: 'Fleet, crew, clients',
-    lede: `Units are ${catalog.settings.units}. Machine assignment is ${catalog.settings.machineAssignment ? 'on' : 'off'}.`,
     back: '#/home',
     body: `<div class="stack">
-      <a class="tap" href="#/setup/units"><span class="tap-title">Units and settings</span></a>
-      <a class="tap" href="#/setup/machines"><span class="tap-title">Machines</span><span class="muted">${catalog.machines.length} in the fleet</span></a>
+      <a class="tap" href="#/setup/clients"><span class="tap-title">Clients and Sites</span></a>
       <a class="tap" href="#/setup/operators"><span class="tap-title">Operators</span></a>
-      <a class="tap" href="#/setup/clients"><span class="tap-title">Clients and sites</span></a>
+      <a class="tap" href="#/setup/machines"><span class="tap-title">Machines</span><span class="muted">${catalog.machines.length} in the fleet</span></a>
+      <a class="tap" href="#/setup/units"><span class="tap-title">Settings</span></a>
     </div>`,
   })
 }
@@ -468,17 +495,29 @@ async function unitsScreen() {
   const settings = (await ensureCatalog()).settings
   if (state.editorKey !== 'units') {
     state.editorKey = 'units'
-    state.form = { units: settings.units, machineAssignment: settings.machineAssignment ? '1' : '0', snowThreshold: settings.snowThreshold }
+    state.form = {
+      units: settings.units,
+      machineAssignment: settings.machineAssignment ? '1' : '0',
+      snowThreshold: settings.snowThreshold,
+      jobEdgeNotify: settings.jobEdgeNotify === 'notify' ? 'notify' : 'silent',
+    }
   }
+  const assigning = state.form.machineAssignment === '1'
   return screen({
     kicker: 'Setup',
-    title: 'Units',
-    lede: 'Imperial is the default.',
+    title: 'Settings',
     back: '#/setup',
-    body: `${choice('units', [['imperial', 'Imperial'], ['metric', 'Metric']])}
-      ${choice('machineAssignment', [['0', 'Machines off'], ['1', 'Machines on']])}
-      <p class="muted">When machines are on, the order is operator first, then machine.</p>
+    body: `<button type="button" class="toggle ${assigning ? 'is-on' : ''}" data-act="toggle-assignment">${assigning ? 'Assign Machines ON' : 'Assign Machines OFF'}</button>
+      <p class="muted">Enforce assigning machines to operators</p>
       <form class="stack" data-form="save-units">
+        <label class="field"><span>Job start / end notification</span>
+          <select name="jobEdgeNotify">
+            <option value="notify" ${state.form.jobEdgeNotify === 'notify' ? 'selected' : ''}>Notify</option>
+            <option value="silent" ${state.form.jobEdgeNotify !== 'notify' ? 'selected' : ''}>Silent</option>
+          </select>
+        </label>
+        <p class="muted">Send operators a notification when it's time to move to the next site.</p>
+        ${choice('units', [['imperial', 'Imperial'], ['metric', 'Metric']])}
         <label class="field"><span>Snow threshold (${esc(settings.snowUnit)})</span><input name="snowThreshold" type="number" min="0" step="0.1" value="${esc(state.form.snowThreshold)}"></label>
         <button class="primary" type="submit">Save settings</button>
       </form>`,
@@ -509,29 +548,47 @@ async function machineForm(id) {
       code: existing?.code || '',
       type: existing?.type || 'loader',
       implement: existing?.implement || '',
-      trackHours: existing ? (existing.trackHours == null ? '' : existing.trackHours ? '1' : '0') : '1',
-      trackKm: existing ? (existing.trackKm == null ? '' : existing.trackKm ? '1' : '0') : '0',
+      tracking: trackingMode(existing),
       lastHours: existing?.lastHours ?? '',
       lastKm: existing?.lastKm ?? '',
     }
   }
+  const tracking = state.form.tracking
+  const showHours = tracking === 'hours' || tracking === 'both'
+  const showKilometers = tracking === 'kilometers' || tracking === 'both'
   return screen({
     kicker: 'Machine',
     title: existing ? existing.code : 'New machine',
-    lede: state.form.type === 'haul_truck' ? 'Hours and kilometres for haul trucks are still an open question.' : 'Loaders track hours. The sander tracks kilometres.',
     back: '#/setup/machines',
     body: `<form class="stack" data-form="save-machine">
         <label class="field"><span>Id</span><input name="code" required value="${esc(state.form.code)}"></label>
         <label class="field"><span>Implement</span><input name="implement" value="${esc(state.form.implement)}"></label>
-        <label class="field"><span>Last hours</span><input name="lastHours" type="number" step="0.1" value="${esc(state.form.lastHours)}"></label>
-        <label class="field"><span>Last kilometres</span><input name="lastKm" type="number" step="0.1" value="${esc(state.form.lastKm)}"></label>
-        <button class="primary" type="submit" data-id="${esc(id || '')}">Save machine</button>
-      </form>
-      ${choice('type', [['loader', 'Loader'], ['sander', 'Sander'], ['haul_truck', 'Haul truck']])}
-      <p class="kicker">Track hours</p>${choice('trackHours', [['', 'Not confirmed'], ['1', 'On'], ['0', 'Off']])}
-      <p class="kicker">Track kilometres</p>${choice('trackKm', [['', 'Not confirmed'], ['1', 'On'], ['0', 'Off']])}
-      ${id ? `<button class="back" type="button" data-act="archive" data-kind="machines" data-id="${esc(id)}">Remove from the fleet</button>` : ''}`,
+        <label class="field"><span>Machine Type</span>
+          <select name="type" data-key="type">
+            ${[['loader', 'Loader'], ['sander', 'Sander'], ['haul_truck', 'Haul truck']].map(([value, label]) => `<option value="${value}" ${state.form.type === value ? 'selected' : ''}>${label}</option>`).join('')}
+          </select>
+        </label>
+        <label class="field"><span>Tracking</span>
+          <select name="tracking" data-key="tracking">
+            ${[['hours', 'Track Hours'], ['kilometers', 'Track Kilometers'], ['both', 'Track both'], ['none', 'none']].map(([value, label]) => `<option value="${value}" ${tracking === value ? 'selected' : ''}>${label}</option>`).join('')}
+          </select>
+        </label>
+        ${showHours ? `<label class="field"><span>Last hours</span><input name="lastHours" type="number" step="0.1" value="${esc(state.form.lastHours)}"></label>` : ''}
+        ${showKilometers ? `<label class="field"><span>Last kilometers</span><input name="lastKm" type="number" step="0.1" value="${esc(state.form.lastKm)}"></label>` : ''}
+        ${id ? `<button class="back" type="button" data-act="archive" data-kind="machines" data-id="${esc(id)}">Remove from the fleet</button>` : ''}
+        <button class="primary" type="submit" data-id="${esc(id || '')}">Save Machine</button>
+      </form>`,
   })
+}
+
+function trackingMode(machine) {
+  if (!machine) return 'none'
+  const hours = machine.trackHours === true
+  const kilometers = machine.trackKm === true
+  if (hours && kilometers) return 'both'
+  if (hours) return 'hours'
+  if (kilometers) return 'kilometers'
+  return 'none'
 }
 
 async function operatorList() {
@@ -553,32 +610,32 @@ async function operatorForm(id) {
     state.editorKey = `operator:${id || 'new'}`
     state.form = {
       label: existing?.label || '',
-      experience: existing?.experience || 'experienced',
+      experience: existing?.experience === 'inexperienced' ? 'inexperienced' : 'experienced',
       usualMachineId: existing?.usualMachineId || '',
       phone: existing?.phone || '',
       email: existing?.email || '',
-      notifyJobEdges: existing ? (existing.notifyJobEdges == null ? '' : existing.notifyJobEdges ? '1' : '0') : '',
     }
   }
+  const experienced = state.form.experience !== 'inexperienced'
   return screen({
     kicker: 'Operator',
     title: existing?.label || 'New operator',
-    lede: 'Job start and end notices are still an open question. The go call is separate.',
     back: '#/setup/operators',
     body: `<form class="stack" data-form="save-operator">
         <label class="field"><span>Label</span><input name="label" required value="${esc(state.form.label)}"></label>
         <label class="field"><span>Phone for texts</span><input name="phone" value="${esc(state.form.phone)}"></label>
         <label class="field"><span>Email for recovery</span><input name="email" type="email" value="${esc(state.form.email)}"></label>
+        <button type="button" class="toggle ${experienced ? 'is-on' : ''}" data-act="toggle-experience">Experienced: ${experienced ? 'YES' : 'NO'}</button>
+        <label class="field"><span>Preferred Machine</span>
+          <select name="usualMachineId">
+            <option value="" ${state.form.usualMachineId ? '' : 'selected'}>None</option>
+            ${catalog.machines.map((machine) => `<option value="${machine.id}" ${state.form.usualMachineId === machine.id ? 'selected' : ''}>${esc(machine.code)}</option>`).join('')}
+          </select>
+        </label>
+        ${state.createdPassword ? `<p class="banner">Not emailed. Share this password: ${esc(state.createdPassword)}</p>` : ''}
+        ${id ? `<button class="back" type="button" data-act="archive" data-kind="operators" data-id="${esc(id)}">Remove operator</button>` : ''}
         <button class="primary" type="submit" data-id="${esc(id || '')}">Save operator</button>
-      </form>
-      ${choice('experience', [['experienced', 'Experienced'], ['inexperienced', 'Inexperienced']])}
-      <p class="kicker">Usual machine</p>
-      <button type="button" class="tap ${state.form.usualMachineId ? '' : 'is-on'}" data-act="set-form" data-key="usualMachineId" data-value=""><span class="tap-title">None</span></button>
-      ${catalog.machines.map((machine) => `<button type="button" class="tap ${state.form.usualMachineId === machine.id ? 'is-on' : ''}" data-act="set-form" data-key="usualMachineId" data-value="${machine.id}"><span class="tap-title">${esc(machine.code)}</span></button>`).join('')}
-      <p class="kicker">Job start / end</p>
-      ${choice('notifyJobEdges', [['', 'Not confirmed'], ['1', 'Notify'], ['0', 'Silent update']])}
-      ${state.createdPassword ? `<p class="banner">Not emailed. Share this password: ${esc(state.createdPassword)}</p>` : ''}
-      ${id ? `<button class="back" type="button" data-act="archive" data-kind="operators" data-id="${esc(id)}">Remove operator</button>` : ''}`,
+      </form>`,
   })
 }
 
@@ -694,21 +751,24 @@ async function operatorHome() {
       body: `<div class="stack">${state.catalog.operators.map((person) => `<button class="tap" type="button" data-act="act-as" data-id="${person.id}"><span class="tap-title">${esc(person.label)}</span></button>`).join('')}</div>`,
     })
   }
-  const operatorId = await currentOperatorId()
-  const plan = (await api(`/api/operator?date=${state.date}&operatorId=${operatorId}`)).payload
+  const operatorId = currentOperatorId()
+  const plan = (await api(shiftQuery(`/api/operator?date=${state.date}&operatorId=${operatorId}`))).payload
   return screen({
     kicker: plan.operator.label,
     title: 'Your sites',
-    lede: plan.day?.weatherNote ? `Weather: ${plan.day.weatherNote}` : 'Weather note is once for the day.',
+    lede: plan.day?.weatherNote ? `Weather: ${plan.day.weatherNote}` : 'Weather note is once for the shift.',
     back: state.me.role === 'dispatcher' ? '#/home' : '',
-    body: `${plan.stops.map((stop) => `<a class="tap" href="#/operator/stop/${stop.id}"><span class="tap-title">${esc(stop.workflow === 'hauling' && stop.fromSiteName ? `${stop.fromSiteName} to ${stop.siteName}` : stop.siteName)}</span><span class="muted">${esc(stop.windowLabel)} · ${esc(stop.status)}</span></a>`).join('') || '<p class="empty">Nothing assigned.</p>'}
-      <form class="stack" data-form="weather">
-        <label class="field"><span>Day's weather</span><input name="note" value="${esc(plan.day?.weatherNote || '')}"></label>
-        <button class="primary" type="submit">Save weather</button>
-      </form>
-      <a class="tap" href="#/operator/preference"><span class="tap-title">Job start and end notices</span><span class="muted">${plan.operator.notifyJobEdges == null ? 'Not confirmed' : plan.operator.notifyJobEdges ? 'Notify' : 'Silent'}</span></a>
-      <a class="tap" href="#/outbox"><span class="tap-title">Messages</span><span class="muted">Not delivered to this phone.</span></a>
-      ${state.me.role === 'dispatcher' ? '<button class="back" type="button" data-act="clear-acting">Switch operator</button>' : '<a class="back" href="#/account">Account</a>'}`,
+    body: `${shiftBar()}
+      <div class="plan-viewport">
+        <div class="plan-pane ${state.slideFrom}">
+          ${plan.stops.map((stop) => `<a class="tap" href="#/operator/stop/${stop.id}"><span class="tap-title">${esc(stop.workflow === 'hauling' && stop.fromSiteName ? `${stop.fromSiteName} to ${stop.siteName}` : stop.siteName)}</span><span class="muted">${esc(stop.windowLabel)} · ${esc(stop.status)}</span></a>`).join('') || '<p class="empty">Nothing assigned.</p>'}
+          <form class="stack" data-form="weather">
+            <label class="field"><span>Day's weather</span><input name="note" value="${esc(plan.day?.weatherNote || '')}"></label>
+            <button class="primary" type="submit">Save weather</button>
+          </form>
+          ${state.me.role === 'dispatcher' ? '<button class="back" type="button" data-act="clear-acting">Switch operator</button>' : ''}
+        </div>
+      </div>`,
   })
 }
 
@@ -718,7 +778,7 @@ function currentOperatorId() {
 
 async function operatorStop(id) {
   const operatorId = currentOperatorId()
-  const plan = (await api(`/api/operator?date=${state.date}&operatorId=${operatorId}`)).payload
+  const plan = (await api(shiftQuery(`/api/operator?date=${state.date}&operatorId=${operatorId}`))).payload
   const stop = plan.stops.find((item) => item.id === id)
   if (!stop) return screen({ title: 'Not on your list', back: '#/operator', body: '' })
   const ticket = (await api(`/api/operator/ticket?stopId=${id}&operatorId=${operatorId}`)).payload.ticket
@@ -743,7 +803,7 @@ async function operatorStop(id) {
 
 async function meterScreen(stopId) {
   const operatorId = currentOperatorId()
-  const plan = (await api(`/api/operator?date=${state.date}&operatorId=${operatorId}`)).payload
+  const plan = (await api(shiftQuery(`/api/operator?date=${state.date}&operatorId=${operatorId}`))).payload
   const stop = plan.stops.find((item) => item.id === stopId)
   const catalog = await ensureCatalog()
   const seat = stop?.crew.find((item) => item.operatorId === operatorId)
@@ -758,16 +818,17 @@ async function meterScreen(stopId) {
     back: `#/operator/stop/${stopId}`,
     body: `${machines.map((item) => `<button type="button" class="tap ${item.id === selected ? 'is-on' : ''}" data-act="choose-meter-machine" data-id="${item.id}" ${seat?.machineId && seat.machineId !== item.id ? 'disabled' : ''}><span class="tap-title">${esc(item.code)}</span></button>`).join('')}
       ${machine && !confirmed ? '<p class="banner">Meter tracking for this machine is not confirmed.</p>' : ''}
-      ${confirmed ? `<form class="stack" data-form="meter-start">
+      ${machine && confirmed && !machine.trackHours && !machine.trackKm ? '<p class="muted">This machine does not track a meter.</p>' : ''}
+      ${machine && (machine.trackHours || machine.trackKm) ? `<form class="stack" data-form="meter-start">
         <input type="hidden" name="stopId" value="${stopId}"><input type="hidden" name="machineId" value="${machine.id}">
         ${machine.trackHours ? `<label class="field"><span>Starting hours</span><input name="hours" type="number" step="0.1" required value="${esc(machine.lastHours ?? '')}"></label>` : ''}
-        ${machine.trackKm ? `<label class="field"><span>Starting kilometres</span><input name="km" type="number" step="0.1" required value="${esc(machine.lastKm ?? '')}"></label>` : ''}
+        ${machine.trackKm ? `<label class="field"><span>Starting kilometers</span><input name="km" type="number" step="0.1" required value="${esc(machine.lastKm ?? '')}"></label>` : ''}
         <button class="primary" type="submit">Confirm starting reading</button>
       </form>
       <form class="stack" data-form="meter-end">
         <input type="hidden" name="stopId" value="${stopId}"><input type="hidden" name="machineId" value="${machine.id}">
         ${machine.trackHours ? '<label class="field"><span>Ending hours</span><input name="hours" type="number" step="0.1"></label>' : ''}
-        ${machine.trackKm ? '<label class="field"><span>Ending kilometres</span><input name="km" type="number" step="0.1"></label>' : ''}
+        ${machine.trackKm ? '<label class="field"><span>Ending kilometers</span><input name="km" type="number" step="0.1"></label>' : ''}
         <button class="primary" type="submit">Save ending reading</button>
       </form>` : ''}`,
   })
@@ -775,7 +836,7 @@ async function meterScreen(stopId) {
 
 async function breakdownScreen(stopId) {
   const operatorId = currentOperatorId()
-  const plan = (await api(`/api/operator?date=${state.date}&operatorId=${operatorId}`)).payload
+  const plan = (await api(shiftQuery(`/api/operator?date=${state.date}&operatorId=${operatorId}`))).payload
   const stop = plan.stops.find((item) => item.id === stopId)
   const catalog = await ensureCatalog()
   const seat = stop?.crew.find((item) => item.operatorId === operatorId)
@@ -795,29 +856,12 @@ async function breakdownScreen(stopId) {
       <form class="stack" data-form="breakdown">
         <input type="hidden" name="stopId" value="${stopId}">
         ${current?.trackHours ? '<label class="field"><span>Ending hours</span><input name="endHours" type="number" step="0.1"></label>' : ''}
-        ${current?.trackKm ? '<label class="field"><span>Ending kilometres</span><input name="endKm" type="number" step="0.1"></label>' : ''}
+        ${current?.trackKm ? '<label class="field"><span>Ending kilometers</span><input name="endKm" type="number" step="0.1"></label>' : ''}
         ${next?.trackHours ? `<label class="field"><span>Starting hours</span><input name="startHours" type="number" step="0.1" value="${esc(next.lastHours ?? '')}"></label>` : ''}
-        ${next?.trackKm ? `<label class="field"><span>Starting kilometres</span><input name="startKm" type="number" step="0.1" value="${esc(next.lastKm ?? '')}"></label>` : ''}
+        ${next?.trackKm ? `<label class="field"><span>Starting kilometers</span><input name="startKm" type="number" step="0.1" value="${esc(next.lastKm ?? '')}"></label>` : ''}
         <label class="field"><span>Note</span><input name="note" value="Breakdown — swap loader"></label>
         <button class="primary" type="submit">Swap machine</button>
       </form>`,
-  })
-}
-
-async function preferenceScreen() {
-  const operatorId = currentOperatorId()
-  const person = (await api(`/api/operator?date=${state.date}&operatorId=${operatorId}`)).payload.operator
-  if (state.editorKey !== `pref:${operatorId}`) {
-    state.editorKey = `pref:${operatorId}`
-    state.form = { notifyJobEdges: person.notifyJobEdges == null ? '' : person.notifyJobEdges ? '1' : '0' }
-  }
-  return screen({
-    kicker: 'Open question',
-    title: 'Job start and end',
-    lede: 'Not confirmed with the dispatcher. The go call always goes out. This only covers a job starting or ending.',
-    back: '#/operator',
-    body: `${choice('notifyJobEdges', [['', 'Not confirmed'], ['1', 'Notify me'], ['0', 'Update quietly']])}
-      <button class="primary" type="button" data-act="save-preference">Save preference</button>`,
   })
 }
 
@@ -894,14 +938,40 @@ const actions = {
     if (result.status !== 200) return fail(result.payload.error)
     await signedIn(result.payload.user)
   },
-  'shift-date'(button) {
-    const [year, month, day] = state.date.split('-').map(Number)
-    state.date = new Date(Date.UTC(year, month - 1, day + Number(button.dataset.days))).toISOString().slice(0, 10)
+  async 'set-shift'(button) {
+    const next = button.dataset.shift === 'night' ? 'night' : 'morning'
+    if (next === state.shift || state.shifting) return
+    state.shifting = true
+    const pane = document.querySelector('.plan-pane')
+    if (pane) {
+      pane.classList.add(next === 'night' ? 'out-left' : 'out-right')
+      await new Promise((resolve) => setTimeout(resolve, 240))
+    }
+    state.shift = next
     state.plan = null
+    state.slideFrom = next === 'night' ? 'from-right' : 'from-left'
+    await draw()
+    const incoming = document.querySelector('.plan-pane')
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        incoming?.classList.remove('from-right', 'from-left')
+        state.slideFrom = ''
+        state.shifting = false
+      })
+    })
+  },
+  'toggle-assignment'() {
+    captureForm()
+    state.form.machineAssignment = state.form.machineAssignment === '1' ? '0' : '1'
+    draw()
+  },
+  'toggle-experience'() {
+    captureForm()
+    state.form.experience = state.form.experience === 'inexperienced' ? 'experienced' : 'inexperienced'
     draw()
   },
   async 'copy-plan'() {
-    const result = await api('/api/plan/copy', { method: 'POST', body: { date: state.date } })
+    const result = await api('/api/plan/copy', { method: 'POST', body: { date: state.date, shift: state.shift } })
     if (result.status !== 200) return fail(result.payload.error)
     state.plan = result.payload
     go('#/home', 'Copied the previous plan.')
@@ -991,14 +1061,14 @@ const actions = {
   },
   async 'save-stop'() {
     const draft = state.draft
-    const result = await api('/api/stops', { method: 'POST', body: { ...draft, date: state.date } })
+    const result = await api('/api/stops', { method: 'POST', body: { ...draft, date: state.date, shift: state.shift } })
     if (result.status !== 200) return fail(result.payload.error)
     state.draft = null
     state.plan = null
     go(`#/plan/${draft.workflow}`, result.payload.warning || 'Added to the plan.')
   },
   async trigger(data) {
-    const result = await api('/api/trigger', { method: 'POST', body: { date: state.date, snow: Number(data.snow) } })
+    const result = await api('/api/trigger', { method: 'POST', body: { date: state.date, shift: state.shift, snow: Number(data.snow) } })
     if (result.status !== 200) return fail(result.payload.error)
     state.triggerResult = result.payload
     state.plan = null
@@ -1026,6 +1096,7 @@ const actions = {
       units: state.form.units,
       machineAssignment: state.form.machineAssignment === '1',
       snowThreshold: Number(data.snowThreshold),
+      jobEdgeNotify: data.jobEdgeNotify === 'notify' ? 'notify' : 'silent',
     } })
     if (result.status !== 200) return fail(result.payload.error)
     state.catalog = null
@@ -1034,11 +1105,19 @@ const actions = {
     go('#/setup', 'Settings saved.')
   },
   async 'save-machine'(data) {
-    const id = document.querySelector('[data-form="save-machine"] button').dataset.id
-    const tri = (value) => (value === '' ? null : value === '1')
+    const id = document.querySelector('[data-form="save-machine"] button[type="submit"]').dataset.id
+    const tracking = data.tracking || state.form.tracking
     const result = await api(id ? `/api/machines/${id}` : '/api/machines', {
       method: id ? 'PATCH' : 'POST',
-      body: { ...data, type: state.form.type, trackHours: tri(state.form.trackHours), trackKm: tri(state.form.trackKm) },
+      body: {
+        code: data.code,
+        implement: data.implement,
+        type: data.type || state.form.type,
+        trackHours: tracking === 'hours' || tracking === 'both',
+        trackKm: tracking === 'kilometers' || tracking === 'both',
+        lastHours: data.lastHours ?? state.form.lastHours,
+        lastKm: data.lastKm ?? state.form.lastKm,
+      },
     })
     if (result.status !== 200) return fail(result.payload.error)
     state.catalog = null
@@ -1046,14 +1125,13 @@ const actions = {
     go('#/setup/machines', 'Machine saved.')
   },
   async 'save-operator'(data) {
-    const id = document.querySelector('[data-form="save-operator"] button').dataset.id
+    const id = document.querySelector('[data-form="save-operator"] button[type="submit"]').dataset.id
     const result = await api(id ? `/api/operators/${id}` : '/api/operators', {
       method: id ? 'PATCH' : 'POST',
       body: {
         ...data,
         experience: state.form.experience,
-        usualMachineId: state.form.usualMachineId,
-        notifyJobEdges: state.form.notifyJobEdges === '' ? null : state.form.notifyJobEdges === '1',
+        usualMachineId: data.usualMachineId ?? state.form.usualMachineId,
       },
     })
     if (result.status !== 200) return fail(result.payload.error)
@@ -1125,7 +1203,7 @@ const actions = {
     draw()
   },
   async weather(data) {
-    const result = await api('/api/weather', { method: 'POST', body: { date: state.date, note: data.note } })
+    const result = await api('/api/weather', { method: 'POST', body: { date: state.date, shift: state.shift, note: data.note } })
     if (result.status !== 200) return fail(result.payload.error)
     go('#/operator', 'Weather saved for the day.')
   },
@@ -1170,16 +1248,16 @@ const actions = {
     if (result.status !== 200) return fail(result.payload.error)
     go(`#/operator/stop/${data.stopId}`, 'Swap recorded. Nothing was sent.')
   },
-  async 'save-preference'() {
-    const value = state.form.notifyJobEdges === '' ? null : state.form.notifyJobEdges === '1'
-    const result = await api('/api/preference', { method: 'POST', body: { operatorId: currentOperatorId(), notifyJobEdges: value } })
-    if (result.status !== 200) return fail(result.payload.error)
-    if (state.me.role === 'operator') state.me.notifyJobEdges = value
-    go('#/operator', 'Preference saved. Still an open question for the dispatcher.')
-  },
 }
 
 document.addEventListener('click', (event) => {
+  const nav = document.querySelector('#nav')
+  if (event.target.closest('[data-act="toggle-menu"]')) {
+    event.preventDefault()
+    nav?.classList.toggle('is-open')
+    return
+  }
+  nav?.classList.remove('is-open')
   const link = event.target.closest('[data-go]')
   if (link) {
     event.preventDefault()
@@ -1190,6 +1268,37 @@ document.addEventListener('click', (event) => {
   if (!button) return
   actions[button.dataset.act]?.(button)
 })
+
+document.addEventListener('change', (event) => {
+  const input = event.target
+  if (!(input instanceof HTMLElement)) return
+  if (input.dataset.act === 'pick-date') {
+    state.date = input.value
+    state.plan = null
+    draw()
+    return
+  }
+  if (!input.dataset.key) return
+  captureForm()
+  state.form[input.dataset.key] = input.value
+  draw()
+})
+
+function renderMenu() {
+  const nav = document.querySelector('#nav')
+  if (!nav) return
+  if (!state.me) {
+    nav.classList.remove('is-open')
+    nav.innerHTML = ''
+    return
+  }
+  const items = state.me.role === 'dispatcher'
+    ? [['#/outbox', 'Messages'], ['#/tickets', 'Tickets'], ['#/export', 'Export'], ['#/setup', 'Setup'], ['#/operator', 'Work a Site'], ['#/account', 'Account']]
+    : [['#/outbox', 'Messages'], ['#/account', 'Account']]
+  const open = nav.classList.contains('is-open')
+  nav.innerHTML = items.map(([href, label]) => `<a href="${href}">${esc(label)}</a>`).join('')
+  nav.classList.toggle('is-open', open)
+}
 
 document.addEventListener('submit', (event) => {
   const form = event.target

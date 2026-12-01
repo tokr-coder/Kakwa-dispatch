@@ -68,6 +68,6 @@ Texts, pushes, and recovery email are not delivered. The app shows the text that
 
 ## Left open
 
-- Whether a job starting or ending notifies the operator or updates quietly. The control is on the operator screen and starts unset. The go call is separate and always notifies.
-- Whether haul trucks record hours, kilometres, or both. Those toggles start unset. Loaders record hours. The sander records kilometres.
+- Job start and end is one crew setting: Notify or Silent. The go call is separate and always notifies.
+- Each machine tracks hours, kilometers, both, or none. Nothing is assumed from the machine type.
 - Evening shift, invoicing, and drag-and-drop planning are not in this build. Two manual CSV exports are: one for the dispatcher, and one per client that omits meters, engine hours, kilometres, operators, and machines.

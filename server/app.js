@@ -127,11 +127,12 @@ async function route(db, method, url, body, user, token) {
   if (method === 'GET' && path === '/api/catalog') return { body: visibleCatalog(catalog(db), user) }
   if (method === 'GET' && path === '/api/plan') {
     if (user.role !== 'dispatcher') throw new HttpError(403, 'Dispatcher sign-in required.')
-    return { body: getPlan(db, url.searchParams.get('date') || zonedDate()) }
+    return { body: getPlan(db, url.searchParams.get('date') || zonedDate(), url.searchParams.get('shift')) }
   }
   if (method === 'GET' && path === '/api/choices') {
     return { body: choices(db, {
       date: url.searchParams.get('date'),
+      shift: url.searchParams.get('shift'),
       workflow: url.searchParams.get('workflow'),
       windowStart: url.searchParams.get('start'),
       windowEnd: url.searchParams.get('end'),
@@ -139,13 +140,13 @@ async function route(db, method, url, body, user, token) {
     }) }
   }
   if (method === 'GET' && path === '/api/messages') {
-    const messages = listMessages(db, url.searchParams.get('date') || zonedDate())
+    const messages = listMessages(db, url.searchParams.get('date') || zonedDate(), url.searchParams.get('shift'))
     const visible = user.role === 'dispatcher' ? messages : messages.filter((message) => message.operatorId === user.operatorId)
     return { body: { messages: visible } }
   }
   if (method === 'GET' && path === '/api/tickets') {
     if (user.role !== 'dispatcher') throw new HttpError(403, 'Dispatcher sign-in required.')
-    return { body: { tickets: listTickets(db, url.searchParams.get('date') || zonedDate()) } }
+    return { body: { tickets: listTickets(db, url.searchParams.get('date') || zonedDate(), url.searchParams.get('shift')) } }
   }
   if (method === 'GET' && path === '/api/operator/ticket') {
     const stop = mustStop(db, url.searchParams.get('stopId'))
@@ -157,12 +158,12 @@ async function route(db, method, url, body, user, token) {
   }
   if (method === 'GET' && path === '/api/operator') {
     const operatorId = actingOperator(user, url.searchParams.get('operatorId'))
-    return { body: operatorPlan(db, operatorId, url.searchParams.get('date') || zonedDate()) }
+    return { body: operatorPlan(db, operatorId, url.searchParams.get('date') || zonedDate(), url.searchParams.get('shift')) }
   }
 
   if (user.role !== 'dispatcher' && isDispatcherPath(method, path)) throw new HttpError(403, 'Dispatcher sign-in required.')
 
-  if (method === 'POST' && path === '/api/plan/copy') return { body: copyPrevious(db, body.date) }
+  if (method === 'POST' && path === '/api/plan/copy') return { body: copyPrevious(db, body.date, body.shift) }
   if (method === 'POST' && path === '/api/stops') return { body: createStop(db, body) }
   const stopMove = path.match(/^\/api\/stops\/([^/]+)\/move$/)
   if (method === 'POST' && stopMove) return { body: moveStop(db, stopMove[1], Number(body.direction)) }
@@ -177,7 +178,7 @@ async function route(db, method, url, body, user, token) {
     removeStop(db, stopId[1])
     return { body: { ok: true } }
   }
-  if (method === 'POST' && path === '/api/trigger') return { body: pullTrigger(db, body.date, body.snow) }
+  if (method === 'POST' && path === '/api/trigger') return { body: pullTrigger(db, body.date, body.snow, body.shift) }
   if (method === 'PATCH' && path === '/api/settings') return { body: saveSettings(db, body) }
   if (method === 'POST' && path === '/api/operators') return { body: saveOperator(db, body) }
   const operator = path.match(/^\/api\/operators\/([^/]+)$/)
@@ -210,7 +211,7 @@ async function route(db, method, url, body, user, token) {
     return { body: { ok: true } }
   }
   if (method === 'GET' && path === '/api/export/dispatcher') {
-    return { csv: dispatcherCsv(db, url.searchParams.get('date') || ''), filename: 'dispatcher-export.csv' }
+    return { csv: dispatcherCsv(db, url.searchParams.get('date') || '', url.searchParams.get('shift')), filename: 'dispatcher-export.csv' }
   }
   if (method === 'POST' && path === '/api/clock') {
     const operatorId = actingOperator(user, body.operatorId)
@@ -225,7 +226,7 @@ async function route(db, method, url, body, user, token) {
   if (method === 'POST' && path === '/api/breakdown') {
     return { body: breakdown(db, { ...body, operatorId: actingOperator(user, body.operatorId) }) }
   }
-  if (method === 'POST' && path === '/api/weather') return { body: setWeather(db, body.date, body.note) }
+  if (method === 'POST' && path === '/api/weather') return { body: setWeather(db, body.date, body.note, body.shift) }
   if (method === 'POST' && path === '/api/sand') {
     return { body: setSand(db, { ...body, operatorId: actingOperator(user, body.operatorId) }) }
   }

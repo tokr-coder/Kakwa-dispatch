@@ -18,7 +18,20 @@ export function getSettings(db) {
     snowThreshold: toDisplay('snow', Number(raw.snow_threshold_inches || 2), units),
     snowUnit: unitLabel('snow', units),
     vapidPublic: raw.vapid_public || '',
+    jobEdgeNotify: raw.job_edge_notify === 'notify' ? 'notify' : 'silent',
   }
+}
+
+export function shiftOf(value) {
+  return value === 'night' ? 'night' : 'morning'
+}
+
+function findDay(db, date, shift) {
+  return db.prepare('SELECT * FROM days WHERE work_date = ? AND shift = ?').get(date, shiftOf(shift))
+}
+
+function putSetting(db, key, value) {
+  db.prepare('INSERT INTO settings (`key`, `value`) VALUES (?, ?) ON DUPLICATE KEY UPDATE `value` = ?').run(key, value, value)
 }
 
 export function saveSettings(db, patch) {
@@ -34,6 +47,7 @@ export function saveSettings(db, patch) {
     if (!Number.isFinite(inches) || inches < 0) throw new HttpError(400, 'Enter a snow amount.')
     db.prepare('UPDATE settings SET `value` = ? WHERE `key` = ?').run(String(inches), 'snow_threshold_inches')
   }
+  if (patch.jobEdgeNotify === 'notify' || patch.jobEdgeNotify === 'silent') putSetting(db, 'job_edge_notify', patch.jobEdgeNotify)
   return getSettings(db)
 }
 
@@ -41,12 +55,14 @@ export function listWorkflows() {
   return workflows
 }
 
-export function getPlan(db, date) {
-  const day = db.prepare('SELECT * FROM days WHERE work_date = ?').get(date)
+export function getPlan(db, date, shift = 'morning') {
+  shift = shiftOf(shift)
+  const day = findDay(db, date, shift)
   const settings = getSettings(db)
-  const previous = db.prepare('SELECT work_date FROM days WHERE work_date < ? ORDER BY work_date DESC LIMIT 1').get(date)
+  const previous = db.prepare('SELECT work_date FROM days WHERE shift = ? AND work_date < ? ORDER BY work_date DESC LIMIT 1').get(shift, date)
   return {
     date,
+    shift,
     day: day ? publicDay(db, day, settings) : null,
     stops: day ? stopsFor(db, day.id).map((stop) => publicStop(db, stop, settings)) : [],
     workflows,
@@ -66,6 +82,7 @@ function publicSettings(settings) {
     snowThreshold: settings.snowThreshold,
     snowUnit: settings.snowUnit,
     vapidPublic: settings.vapidPublic,
+    jobEdgeNotify: settings.jobEdgeNotify,
   }
 }
 
@@ -163,12 +180,12 @@ export function pairingWarning(db, operatorIds) {
   return 'This site has no experienced lead.'
 }
 
-export function choices(db, { date, workflow, windowStart, windowEnd, releaseAt, ignoreStopId }) {
+export function choices(db, { date, shift, workflow, windowStart, windowEnd, releaseAt, ignoreStopId }) {
   const start = parseTime(windowStart)
   const end = parseTime(windowEnd)
   if (start == null || end == null || end <= start) throw new HttpError(400, 'Enter a start and an end.')
   const release = parseTime(releaseAt)
-  const day = db.prepare('SELECT * FROM days WHERE work_date = ?').get(date)
+  const day = findDay(db, date, shift)
   const stops = day ? stopsFor(db, day.id).filter((stop) => stop.id !== ignoreStopId) : []
   const window = { start, end, release }
   const operators = db.prepare('SELECT * FROM operators WHERE active = 1 ORDER BY label').all().map((operator) => ({
@@ -292,7 +309,7 @@ export function createStop(db, input) {
   if (!settings.machineAssignment) {
     for (const id of operatorIds) machines[id] = null
   }
-  const day = ensureDay(db, input.date)
+  const day = ensureDay(db, input.date, input.shift)
   if (stopsFor(db, day.id, workflow.id).some((stop) => stop.site_id === site.id && workflow.id !== 'hauling')) {
     throw new HttpError(400, `${site.name} is already on this ${workflow.label.toLowerCase()} plan.`)
   }
@@ -333,12 +350,13 @@ function assertMachineFits(db, machineId, workflow) {
   if (machine.type !== MACHINE_TYPE[workflow]) throw new HttpError(400, `${machine.code} is not used for this work.`)
 }
 
-function ensureDay(db, date) {
+function ensureDay(db, date, shift = 'morning') {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date || '')) throw new HttpError(400, 'Pick a date.')
-  let day = db.prepare('SELECT * FROM days WHERE work_date = ?').get(date)
+  shift = shiftOf(shift)
+  let day = findDay(db, date, shift)
   if (!day) {
     const id = randomUUID()
-    db.prepare('INSERT INTO days (id, work_date) VALUES (?, ?)').run(id, date)
+    db.prepare('INSERT INTO days (id, work_date, shift) VALUES (?, ?, ?)').run(id, date, shift)
     day = db.prepare('SELECT * FROM days WHERE id = ?').get(id)
   }
   return day
@@ -508,12 +526,13 @@ export function switchSite(db, { stopId, operatorId, siteId, windowStart, reason
   }
 }
 
-export function copyPrevious(db, date) {
-  const previous = db.prepare('SELECT * FROM days WHERE work_date < ? ORDER BY work_date DESC LIMIT 1').get(date)
+export function copyPrevious(db, date, shift = 'morning') {
+  shift = shiftOf(shift)
+  const previous = db.prepare('SELECT * FROM days WHERE shift = ? AND work_date < ? ORDER BY work_date DESC LIMIT 1').get(shift, date)
   if (!previous) throw new HttpError(400, 'There is no earlier plan to copy.')
-  const existing = db.prepare('SELECT * FROM days WHERE work_date = ?').get(date)
+  const existing = findDay(db, date, shift)
   if (existing && stopsFor(db, existing.id).length) throw new HttpError(400, 'This day already has a plan.')
-  const day = ensureDay(db, date)
+  const day = ensureDay(db, date, shift)
   db.exec('BEGIN')
   try {
     for (const stop of stopsFor(db, previous.id)) {
@@ -534,14 +553,14 @@ export function copyPrevious(db, date) {
     db.exec('ROLLBACK')
     throw error
   }
-  return getPlan(db, date)
+  return getPlan(db, date, shift)
 }
 
-export function pullTrigger(db, date, snowDisplay) {
+export function pullTrigger(db, date, snowDisplay, shift = 'morning') {
   const settings = getSettings(db)
   const inches = fromDisplay('snow', Number(snowDisplay), settings.units)
   if (!Number.isFinite(inches) || inches < 0) throw new HttpError(400, 'Enter how much snow has fallen.')
-  const day = ensureDay(db, date)
+  const day = ensureDay(db, date, shift)
   const threshold = Number(db.prepare('SELECT `value` FROM settings WHERE `key` = ?').get('snow_threshold_inches').value)
   db.prepare('UPDATE days SET snow_inches = ?, trigger_at = ?, trigger_result = ? WHERE id = ?').run(
     inches, nowIso(), inches < threshold ? 'no_go' : 'go', day.id,
@@ -626,14 +645,14 @@ function publicMessage(row) {
   }
 }
 
-export function listMessages(db, date) {
-  const day = db.prepare('SELECT * FROM days WHERE work_date = ?').get(date)
+export function listMessages(db, date, shift = 'morning') {
+  const day = findDay(db, date, shift)
   if (!day) return []
   return db.prepare('SELECT * FROM messages WHERE day_id = ? ORDER BY created_at').all(day.id).map(publicMessage)
 }
 
 function maybeJobEdge(db, day, operator, kind, body) {
-  if (operator.notify_job_edges !== 1) return []
+  if (getSettings(db).jobEdgeNotify !== 'notify') return []
   return notifyOperator(db, day, operator.id, kind, body)
 }
 
@@ -782,10 +801,10 @@ export function breakdown(db, { stopId, operatorId, toMachineId, ending, startin
   return publicStop(db, mustStop(db, stopId))
 }
 
-export function setWeather(db, date, note) {
-  const day = ensureDay(db, date)
+export function setWeather(db, date, note, shift = 'morning') {
+  const day = ensureDay(db, date, shift)
   db.prepare('UPDATE days SET weather_note = ? WHERE id = ?').run(String(note || '').slice(0, 280), day.id)
-  return getPlan(db, date).day
+  return getPlan(db, date, shift).day
 }
 
 export function setSand(db, { stopId, operatorId, yards }) {
@@ -818,13 +837,13 @@ export function addLoad(db, { stopId, operatorId }) {
 }
 
 export function setPreference(db, operatorId, value) {
-  const stored = value === true || value === 1 ? 1 : value === false || value === 0 ? 0 : null
-  db.prepare('UPDATE operators SET notify_job_edges = ? WHERE id = ?').run(stored, operatorId)
-  return db.prepare('SELECT id, label, notify_job_edges FROM operators WHERE id = ?').get(operatorId)
+  const mode = value === true || value === 1 ? 'notify' : 'silent'
+  putSetting(db, 'job_edge_notify', mode)
+  return { id: operatorId, jobEdgeNotify: mode }
 }
 
-export function listTickets(db, date) {
-  const day = db.prepare('SELECT * FROM days WHERE work_date = ?').get(date)
+export function listTickets(db, date, shift = 'morning') {
+  const day = findDay(db, date, shift)
   if (!day) return []
   return db.prepare('SELECT * FROM tickets WHERE day_id = ? ORDER BY clock_in').all(day.id).map((ticket) => publicTicket(db, ticket))
 }
@@ -880,8 +899,8 @@ export function publicTicket(db, ticket) {
   }
 }
 
-export function dispatcherCsv(db, date) {
-  const tickets = date ? listTickets(db, date) : allTickets(db)
+export function dispatcherCsv(db, date, shift = 'morning') {
+  const tickets = date ? listTickets(db, date, shift) : allTickets(db)
   const header = ['occurrence_id', 'billable_occurrences', 'client', 'site', 'date', 'workflow', 'clock_in', 'clock_out', 'clock_in_2', 'clock_out_2', 'hours', 'operators', 'machines', 'meter_readings', 'usage', 'sand_volume', 'loads', 'weather', 'notes']
   const rows = tickets.map((ticket) => [
     ticket.occurrenceId,
@@ -938,8 +957,8 @@ export function mustStop(db, id) {
   return stop
 }
 
-export function operatorPlan(db, operatorId, date) {
-  const plan = getPlan(db, date)
+export function operatorPlan(db, operatorId, date, shift = 'morning') {
+  const plan = getPlan(db, date, shift)
   const mine = plan.stops.filter((stop) => stop.crew.some((seat) => seat.operatorId === operatorId))
   const operator = db.prepare('SELECT * FROM operators WHERE id = ?').get(operatorId)
   return {
@@ -1030,17 +1049,16 @@ export function publicSite(db, row, settings = getSettings(db)) {
 export function saveOperator(db, input, id) {
   if (!input.label?.trim()) throw new HttpError(400, 'Enter the operator label.')
   if (!['experienced', 'inexperienced'].includes(input.experience)) throw new HttpError(400, 'Pick experienced or inexperienced.')
-  const notify = input.notifyJobEdges === true ? 1 : input.notifyJobEdges === false ? 0 : null
   if (id) {
-    db.prepare(`UPDATE operators SET label = ?, experience = ?, usual_machine_id = ?, phone = ?, email = ?, notify_job_edges = ? WHERE id = ?`).run(
-      input.label.trim(), input.experience, input.usualMachineId || null, input.phone || '', input.email || '', notify, id,
+    db.prepare(`UPDATE operators SET label = ?, experience = ?, usual_machine_id = ?, phone = ?, email = ? WHERE id = ?`).run(
+      input.label.trim(), input.experience, input.usualMachineId || null, input.phone || '', input.email || '', id,
     )
     if (input.email) db.prepare('UPDATE users SET email = ? WHERE operator_id = ?').run(input.email.trim(), id)
     return publicOperator(db.prepare('SELECT * FROM operators WHERE id = ?').get(id))
   }
   const operatorId = randomUUID()
   db.prepare(`INSERT INTO operators (id, label, experience, usual_machine_id, phone, email, notify_job_edges, active)
-    VALUES (?, ?, ?, ?, ?, ?, ?, 1)`).run(operatorId, input.label.trim(), input.experience, input.usualMachineId || null, input.phone || '', input.email || '', notify)
+    VALUES (?, ?, ?, ?, ?, ?, NULL, 1)`).run(operatorId, input.label.trim(), input.experience, input.usualMachineId || null, input.phone || '', input.email || '')
   const password = input.password || `crew-${operatorId.slice(0, 8)}`
   db.prepare('INSERT INTO users (id, email, password_hash, role, operator_id, active) VALUES (?, ?, ?, ?, ?, 1)').run(
     randomUUID(), (input.email || `${operatorId}@kakwa.example`).trim(), hashPassword(password), 'operator', operatorId,
