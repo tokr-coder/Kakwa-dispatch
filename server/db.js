@@ -182,6 +182,12 @@ const SCHEMA = [
   created_at VARCHAR(40) NOT NULL,
   PRIMARY KEY (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+  `CREATE TABLE IF NOT EXISTS plan_starts (
+  day_id VARCHAR(64) NOT NULL,
+  workflow VARCHAR(32) NOT NULL,
+  start_minute INT NOT NULL,
+  PRIMARY KEY (day_id, workflow)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
   `CREATE TABLE IF NOT EXISTS push_subscriptions (
   id VARCHAR(512) NOT NULL,
   user_id VARCHAR(64) NOT NULL,

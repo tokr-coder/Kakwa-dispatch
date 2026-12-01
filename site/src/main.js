@@ -4,6 +4,7 @@ import { startAuthentication, startRegistration } from '@simplewebauthn/browser'
 const state = {
   me: null,
   date: '',
+  today: '',
   shift: 'morning',
   slideFrom: '',
   shifting: false,
@@ -187,6 +188,20 @@ function recover() {
   })
 }
 
+function planName() {
+  if (!state.date || state.date === state.today) return 'Today'
+  const [year, month, day] = state.date.split('-').map(Number)
+  if (!year || !month || !day) return state.date
+  const todayYear = Number(String(state.today || '').slice(0, 4))
+  return new Intl.DateTimeFormat('en-US', {
+    timeZone: 'UTC',
+    weekday: 'long',
+    month: 'long',
+    day: 'numeric',
+    year: year === todayYear ? undefined : 'numeric',
+  }).format(new Date(Date.UTC(year, month - 1, day)))
+}
+
 function shiftBar() {
   return `<div class="shift-tabs" role="tablist">
       <button type="button" class="shift-tab ${state.shift === 'morning' ? 'is-on' : ''}" role="tab" aria-selected="${state.shift === 'morning'}" data-act="set-shift" data-shift="morning">Morning Shift</button>
@@ -203,7 +218,7 @@ async function home() {
       <a class="trigger" href="#/trigger">Pull the Trigger</a>
       <div class="plan-viewport">
         <div class="plan-pane ${state.slideFrom}">
-          <div class="screen-h"><h1>Today's Plan</h1></div>
+          <div class="screen-h"><h1>${esc(planName())}</h1></div>
           ${plan.hasPrevious && !plan.stops.length ? '<button class="tap" type="button" data-act="copy-plan"><span class="tap-title">Start from last storm</span><span class="muted">Copy the previous plan, then adjust it.</span></button>' : ''}
           <div class="stack">
             ${plan.workflows.filter((item) => item.phase === 'snow').map((item) => `<a class="tap" href="#/plan/${item.id}"><span class="tap-title">${esc(item.label)}</span><span class="muted">${counts[item.id] || 0} on the plan</span></a>`).join('')}
@@ -213,30 +228,54 @@ async function home() {
   })
 }
 
+function planTools(workflow, plan) {
+  return `<label class="field"><span>Starts at</span><input type="time" data-act="plan-start" data-workflow="${esc(workflow)}" value="${esc(plan.starts?.[workflow] || '')}"></label>
+    <button class="tap" type="button" data-act="clear-plan" data-workflow="${esc(workflow)}"><span class="tap-title">Clear Plan</span><span class="muted">Clears this plan only.</span></button>
+    <form class="stack" data-form="copy-plan-from">
+      <input type="hidden" name="workflow" value="${esc(workflow)}">
+      <label class="field"><span>Copy from date</span><input name="fromDate" type="date" required></label>
+      <button class="primary" type="submit">Copy from Date</button>
+    </form>`
+}
+
+function previewPlacement(workflow, duration, site) {
+  const stops = (state.plan?.stops || []).filter((stop) => stop.workflow === workflow)
+  const last = stops[stops.length - 1]
+  let startMin = last ? minutesOf(last.windowEnd) : minutesOf(state.plan?.starts?.[workflow] || '')
+  if (!Number.isFinite(startMin)) startMin = minutesOf(site?.windowStart || '')
+  if (!Number.isFinite(startMin)) startMin = 5 * 60
+  return { start: formatMinutes(startMin), end: formatMinutes(startMin + duration) }
+}
+
 async function planView(workflow) {
   const plan = await loadPlan()
   const info = plan.workflows.find((item) => item.id === workflow)
   const stops = plan.stops.filter((stop) => stop.workflow === workflow)
   return screen({
     kicker: info.label,
-    title: state.date,
+    title: planName(),
     lede: workflow === 'hauling' ? 'Hauls are timed moves, with travel and load buffers.' : workflow === 'sanding' ? 'The sander can cover more than one site at a time.' : 'Overlapping windows run together when the crew is free.',
     back: '#/home',
-    body: `${stops.length ? `<ol class="steps">${stops.map((stop, index) => card(stop, index, stops.length)).join('')}</ol>` : '<p class="empty">Nothing on this plan yet.</p>'}
+    body: `${planTools(workflow, plan)}
+      ${stops.length ? `<ol class="steps">${stops.map((stop, index) => card(stop, index, stops.length, plan.settings.machineAssignment)).join('')}</ol>` : '<p class="empty">Nothing on this plan yet.</p>'}
       <a class="primary" href="#/wizard/${workflow}/${workflow === 'hauling' ? 'from' : 'site'}">Add</a>`,
   })
 }
 
-function card(stop, index, total) {
+function crewList(crew, assigning) {
+  return `<ul class="crew">${crew.map((seat) => `<li><strong>${esc(seat.operatorLabel)}</strong>${assigning ? `<span>${esc(seat.machineCode || 'No machine')}</span>` : ''}</li>`).join('')}</ul>`
+}
+
+function card(stop, index, total, assigning) {
   const title = stop.workflow === 'hauling' ? `${stop.fromSiteName} to ${stop.siteName}` : stop.siteName
   return `<li class="card">
     <p class="kicker">${esc(stop.status)}</p>
     <h2>${esc(title)}</h2>
-    <p class="muted">${esc(stop.windowLabel)}${stop.releaseLabel ? ` · leave ${esc(stop.releaseLabel)}` : ''}</p>
+    <p class="muted">Start ${esc(stop.windowStart)} · End ${esc(stop.windowEnd)}${stop.releaseLabel ? ` · leave ${esc(stop.releaseLabel)}` : ''}</p>
     ${tags(stop.tags)}
     ${stop.holdReason ? `<p class="banner">${esc(stop.holdReason)}</p>` : ''}
     ${stop.driverNote ? `<p>${esc(stop.driverNote)}</p>` : ''}
-    <ul class="crew">${stop.crew.map((seat) => `<li><strong>${esc(seat.operatorLabel)}</strong><span>${esc(seat.machineCode || 'No machine')}</span></li>`).join('')}</ul>
+    ${crewList(stop.crew, assigning)}
     <div class="arrows">
       <button type="button" data-act="move-stop" data-id="${stop.id}" data-direction="-1" ${index === 0 ? 'disabled' : ''}>Up</button>
       <button type="button" data-act="move-stop" data-id="${stop.id}" data-direction="1" ${index === total - 1 ? 'disabled' : ''}>Down</button>
@@ -287,7 +326,7 @@ async function planningStop(stop, plan) {
     for (const seat of stop.crew) state.form[`machine:${seat.operatorId}`] = seat.machineId || ''
   }
   const form = state.form
-  const choices = await api(shiftQuery(`/api/choices?date=${state.date}&workflow=${stop.workflow}&start=${form.planStart}&end=${form.planEnd}&release=${form.planRelease || ''}&ignore=${stop.id}`))
+  const choices = await api(shiftQuery(`/api/choices?date=${state.date}&workflow=${stop.workflow}&start=${stop.windowStart}&end=${stop.windowEnd}&release=${form.planRelease || ''}&ignore=${stop.id}`))
   const people = choices.status === 200 ? choices.payload.operators : []
   const machines = choices.status === 200 ? choices.payload.machines.filter((machine) => machine.state !== 'unneeded') : []
   const siblings = plan.stops.filter((item) => item.workflow === stop.workflow)
@@ -305,14 +344,13 @@ async function planningStop(stop, plan) {
         <input type="hidden" name="stopId" value="${stop.id}">
         <input type="hidden" name="siteId" value="${stop.siteId}">
         <input type="hidden" name="workflow" value="${stop.workflow}">
-        <p class="kicker">Times</p>
+        <p class="kicker">This step</p>
+        <p>Start ${esc(stop.windowStart)}</p>
+        <p>End ${esc(stop.windowEnd)}</p>
         ${stop.workflow === 'hauling' ? `<label class="field"><span>Leaves from</span><select name="fromSiteId">${catalog.sites.map((item) => `<option value="${item.id}" ${form.fromSiteId === item.id ? 'selected' : ''}>${esc(item.name)}</option>`).join('')}</select></label>
-          <label class="field"><span>Depart</span><input name="planStart" type="time" required value="${esc(form.planStart)}"></label>
           <label class="field"><span>Load buffer, minutes</span><input name="loadMinutes" type="number" min="0" required value="${esc(form.loadMinutes)}"></label>
           <label class="field"><span>Travel, minutes</span><input name="travelMinutes" type="number" min="0" required value="${esc(form.travelMinutes)}"></label>
-          <label class="field"><span>Unload buffer, minutes</span><input name="unloadMinutes" type="number" min="0" required value="${esc(form.unloadMinutes)}"></label>` : `<label class="field"><span>Start</span><input name="planStart" type="time" required value="${esc(form.planStart)}"></label>
-          <label class="field"><span>End</span><input name="planEnd" type="time" required value="${esc(form.planEnd)}"></label>
-          ${stop.workflow === 'pushing' ? `<label class="field"><span>Leave for the next site at</span><input name="planRelease" type="time" value="${esc(form.planRelease)}"></label>` : ''}`}
+          <label class="field"><span>Unload buffer, minutes</span><input name="unloadMinutes" type="number" min="0" required value="${esc(form.unloadMinutes)}"></label>` : stop.workflow === 'pushing' ? `<label class="field"><span>Leave for the next site at</span><input name="planRelease" type="time" value="${esc(form.planRelease)}"></label>` : ''}
         <p class="kicker">Crew</p>
         <div class="stack">${people.map((person) => `<button type="button" class="tap ${ids.includes(person.id) ? 'is-on' : ''}" data-act="toggle-plan-operator" data-id="${person.id}" ${person.state === 'taken' ? 'disabled' : ''}>
           <span class="tap-title">${esc(person.label)}</span>
@@ -350,7 +388,7 @@ async function operatingStop(stop) {
     back: `#/plan/${stop.workflow}`,
     body: `<p class="mode mode-live">Operating</p>
       ${site?.phone ? `<p>${esc(site.phone)}</p>` : ''}${stop.notes ? `<p>${esc(stop.notes)}</p>` : ''}${stop.hazards ? `<p class="banner">${esc(stop.hazards)}</p>` : ''}
-      <ul class="crew">${stop.crew.map((seat) => `<li><strong>${esc(seat.operatorLabel)}</strong><span>${esc(seat.machineCode || 'No machine')}</span></li>`).join('')}</ul>
+      ${crewList(stop.crew, catalog.settings.machineAssignment)}
       <form class="stack" data-form="note">
         <input type="hidden" name="id" value="${stop.id}">
         <label class="field"><span>Crew note</span><textarea name="note">${esc(stop.driverNote)}</textarea></label>
@@ -375,6 +413,7 @@ function offers(site, workflow) {
 
 async function wizardView(workflow, step) {
   await ensureCatalog()
+  await loadPlan()
   if (!state.draft || state.draft.workflow !== workflow) {
     state.draft = { workflow, operatorIds: [], machines: {}, travelMinutes: 20, loadMinutes: 15, unloadMinutes: 20, releaseAt: '', machineCursor: 0 }
   }
@@ -427,15 +466,19 @@ function windowStep() {
 
 function haulTimes() {
   const draft = state.draft
+  const site = siteById(draft.siteId)
+  const duration = Number(draft.loadMinutes) + Number(draft.travelMinutes) + Number(draft.unloadMinutes)
+  const placed = previewPlacement('hauling', Number.isFinite(duration) ? duration : 0, site)
   return screen({
     kicker: 'Haul',
     title: 'Times and buffers',
     back: '#/wizard/hauling/to',
-    body: `<form class="stack" data-form="haul-times">
-      <label class="field"><span>Depart</span><input name="windowStart" type="time" required value="${esc(draft.windowStart || '10:00')}"></label>
-      <label class="field"><span>Load buffer, minutes</span><input name="loadMinutes" type="number" min="0" required value="${esc(draft.loadMinutes)}"></label>
-      <label class="field"><span>Travel, minutes</span><input name="travelMinutes" type="number" min="0" required value="${esc(draft.travelMinutes)}"></label>
-      <label class="field"><span>Unload buffer, minutes</span><input name="unloadMinutes" type="number" min="0" required value="${esc(draft.unloadMinutes)}"></label>
+    body: `<p>Start <span data-step-start>${esc(placed?.start || '')}</span></p>
+      <p>End <span data-step-end>${esc(placed?.end || '')}</span></p>
+      <form class="stack" data-form="haul-times">
+      <label class="field"><span>Load buffer, minutes</span><input name="loadMinutes" type="number" min="0" required data-haul="1" value="${esc(draft.loadMinutes)}"></label>
+      <label class="field"><span>Travel, minutes</span><input name="travelMinutes" type="number" min="0" required data-haul="1" value="${esc(draft.travelMinutes)}"></label>
+      <label class="field"><span>Unload buffer, minutes</span><input name="unloadMinutes" type="number" min="0" required data-haul="1" value="${esc(draft.unloadMinutes)}"></label>
       <button class="primary" type="submit">Choose operators</button>
     </form>`,
   })
@@ -965,6 +1008,7 @@ async function signedIn(user) {
   state.plan = null
   if (!state.date) {
     const me = await api('/api/me')
+    state.today = me.payload.today || state.today
     state.date = me.payload.today || ''
   }
   go(user.role === 'dispatcher' ? '#/home' : '#/operator')
@@ -1097,15 +1141,23 @@ const actions = {
     go(`#/plan/${result.payload.workflow}`, 'New go logged. It was not sent to a phone.')
   },
   'pick-site'(button) {
-    if (button.dataset.step === 'from') state.draft.fromSiteId = button.dataset.id
-    else {
-      state.draft.siteId = button.dataset.id
-      const site = siteById(button.dataset.id)
-      state.draft.windowStart = site.windowStart || '05:00'
-      state.draft.windowEnd = site.windowEnd || '07:00'
+    if (button.dataset.step === 'from') {
+      state.draft.fromSiteId = button.dataset.id
+      go('#/wizard/hauling/to')
+      return
     }
-    const next = button.dataset.step === 'from' ? 'to' : button.dataset.step === 'to' ? 'times' : 'window'
-    go(`#/wizard/${state.draft.workflow}/${next}`)
+    state.draft.siteId = button.dataset.id
+    const site = siteById(button.dataset.id)
+    if (button.dataset.step === 'to') {
+      go('#/wizard/hauling/times')
+      return
+    }
+    const duration = durationBetween(site.windowStart, site.windowEnd) || 120
+    const placed = previewPlacement(state.draft.workflow, duration, site)
+    state.draft.windowStart = placed.start
+    state.draft.windowEnd = placed.end
+    state.draft.releaseAt = ''
+    go(`#/wizard/${state.draft.workflow}/operators`)
   },
   window(data) {
     const changed = data.windowStart !== state.draft.windowStart || data.windowEnd !== state.draft.windowEnd || (data.releaseAt || '') !== (state.draft.releaseAt || '')
@@ -1118,9 +1170,35 @@ const actions = {
     go(`#/wizard/${state.draft.workflow}/operators`)
   },
   'haul-times'(data) {
-    Object.assign(state.draft, data)
-    state.draft.windowEnd = formatMinutes(minutesOf(data.windowStart) + Number(data.loadMinutes) + Number(data.travelMinutes) + Number(data.unloadMinutes))
+    state.draft.loadMinutes = data.loadMinutes
+    state.draft.travelMinutes = data.travelMinutes
+    state.draft.unloadMinutes = data.unloadMinutes
+    const site = siteById(state.draft.siteId)
+    const duration = Number(data.loadMinutes) + Number(data.travelMinutes) + Number(data.unloadMinutes)
+    const placed = previewPlacement('hauling', duration, site)
+    if (placed) {
+      state.draft.windowStart = placed.start
+      state.draft.windowEnd = placed.end
+    }
     go('#/wizard/hauling/operators')
+  },
+  async 'plan-start'(input) {
+    const result = await api('/api/plan/start', { method: 'POST', body: { date: state.date, shift: state.shift, workflow: input.dataset.workflow, start: input.value } })
+    if (result.status !== 200) return fail(result.payload.error)
+    state.plan = result.payload
+    draw()
+  },
+  async 'clear-plan'(button) {
+    const result = await api('/api/plan/clear', { method: 'POST', body: { date: state.date, shift: state.shift, workflow: button.dataset.workflow } })
+    if (result.status !== 200) return fail(result.payload.error)
+    state.plan = result.payload
+    go(`#/plan/${button.dataset.workflow}`, 'Plan cleared.')
+  },
+  async 'copy-plan-from'(data) {
+    const result = await api('/api/plan/copy-from', { method: 'POST', body: { date: state.date, shift: state.shift, workflow: data.workflow, fromDate: data.fromDate } })
+    if (result.status !== 200) return fail(result.payload.error)
+    state.plan = result.payload
+    go(`#/plan/${data.workflow}`, 'Copied that plan.')
   },
   'toggle-operator'(button) {
     const id = button.dataset.id
@@ -1411,7 +1489,22 @@ document.addEventListener('input', (event) => {
 document.addEventListener('change', (event) => {
   const input = event.target
   if (!(input instanceof HTMLElement)) return
+  if (input.dataset.haul) {
+    state.draft[input.name] = input.value
+    const site = siteById(state.draft?.siteId)
+    const duration = Number(state.draft.loadMinutes) + Number(state.draft.travelMinutes) + Number(state.draft.unloadMinutes)
+    const placed = previewPlacement('hauling', duration, site)
+    const start = document.querySelector('[data-step-start]')
+    const end = document.querySelector('[data-step-end]')
+    if (start) start.textContent = placed?.start || ''
+    if (end) end.textContent = placed?.end || ''
+    return
+  }
   if (input.dataset.window) syncWindow(input)
+  if (input.dataset.act === 'plan-start') {
+    actions['plan-start'](input)
+    return
+  }
   if (input.dataset.act === 'pick-date') {
     state.date = input.value
     state.plan = null
@@ -1460,6 +1553,7 @@ async function restoreSession() {
   const me = await api('/api/me')
   if (me.status === 200) {
     state.me = me.payload.user
+    state.today = me.payload.today
     state.date = me.payload.today
   }
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {})

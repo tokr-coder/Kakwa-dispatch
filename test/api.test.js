@@ -60,6 +60,8 @@ test('planning enforces bylaw, release, pairing warning, and one occurrence', as
   const api = client()
   await api('/api/auth/login', { method: 'POST', body: { email: 'dispatcher@kakwa.example', password: 'spruce-day-shift' } })
   const date = addDays(today, 2)
+  const armed = await api('/api/plan/start', { method: 'POST', body: { date, workflow: 'pushing', start: '05:00' } })
+  assert.equal(armed.status, 200, armed.payload.error)
   const early = await api('/api/stops', { method: 'POST', body: {
     date, workflow: 'pushing', siteId: 'site-riverstone', windowStart: '05:00', windowEnd: '07:00', operatorIds: ['op-1'],
   } })
@@ -68,22 +70,28 @@ test('planning enforces bylaw, release, pairing warning, and one occurrence', as
   const first = await api('/api/stops', { method: 'POST', body: {
     date, workflow: 'pushing', siteId: 'site-northgate', windowStart: '05:00', windowEnd: '07:00', releaseAt: '06:30', operatorIds: ['op-1'],
   } })
-  assert.equal(first.status, 200)
+  assert.equal(first.status, 200, first.payload.error)
+  assert.equal(first.payload.stop.windowStart, '05:00')
+  assert.equal(first.payload.stop.windowEnd, '07:00')
+  assert.equal(first.payload.stop.releaseAt, '06:30')
   assert.equal(first.payload.stop.crew[0].machineCode, '')
   const handoff = await api('/api/stops', { method: 'POST', body: {
     date, workflow: 'pushing', siteId: 'site-pinnacle', windowStart: '06:30', windowEnd: '08:30', operatorIds: ['op-1'],
   } })
   assert.equal(handoff.status, 200, handoff.payload.error)
-  const blocked = await api('/api/stops', { method: 'POST', body: {
-    date, workflow: 'pushing', siteId: 'site-horizon', windowStart: '06:00', windowEnd: '08:00', operatorIds: ['op-1'],
+  assert.equal(handoff.payload.stop.windowStart, '07:00')
+  assert.equal(handoff.payload.stop.windowEnd, '09:30')
+  const overlap = await api('/api/stops', { method: 'POST', body: {
+    date, workflow: 'sanding', siteId: 'site-riverstone', windowStart: '05:15', windowEnd: '06:00', operatorIds: ['op-1'],
   } })
-  assert.equal(blocked.status, 400)
-  assert.match(blocked.payload.error, /Operator 1/)
+  assert.equal(overlap.status, 400)
+  assert.match(overlap.payload.error, /Operator 1/)
   const pair = await api('/api/stops', { method: 'POST', body: {
     date, workflow: 'pushing', siteId: 'site-horizon', windowStart: '09:00', windowEnd: '11:00', operatorIds: ['op-3', 'op-5'],
   } })
-  assert.equal(pair.status, 200)
+  assert.equal(pair.status, 200, pair.payload.error)
   assert.match(pair.payload.warning, /no experienced lead/)
+  assert.equal(pair.payload.stop.windowStart, '09:30')
   await api('/api/settings', { method: 'PATCH', body: { machineAssignment: true } })
   const loaders = await api('/api/stops', { method: 'POST', body: {
     date: addDays(today, 3), workflow: 'pushing', siteId: 'site-cedar', windowStart: '08:00', windowEnd: '10:00',
@@ -94,8 +102,8 @@ test('planning enforces bylaw, release, pairing warning, and one occurrence', as
     date: addDays(today, 3), workflow: 'pushing', siteId: 'site-horizon', windowStart: '09:00', windowEnd: '11:00',
     operatorIds: ['op-3'], machines: { 'op-3': 'ld-12' },
   } })
-  assert.equal(double.status, 400)
-  assert.match(double.payload.error, /LD-12/)
+  assert.equal(double.status, 200, double.payload.error)
+  assert.equal(double.payload.stop.windowStart, '10:00')
   await api('/api/settings', { method: 'PATCH', body: { machineAssignment: false } })
 })
 
@@ -201,4 +209,98 @@ test('haul meter toggles stay unconfirmed until someone sets them', async () => 
   } })
   assert.equal(saved.payload.trackHours, false)
   assert.equal(saved.payload.trackKm, true)
+})
+
+test('copy and clear stay on one plan, and a duration change retimes the following steps', async () => {
+  const api = client()
+  await api('/api/auth/login', { method: 'POST', body: { email: 'dispatcher@kakwa.example', password: 'spruce-day-shift' } })
+  const source = addDays(today, 8)
+  const dest = addDays(today, 9)
+  const empty = addDays(today, 10)
+  const first = await api('/api/stops', { method: 'POST', body: {
+    date: source, workflow: 'pushing', siteId: 'site-northgate', windowStart: '05:00', windowEnd: '07:00', operatorIds: ['op-2'],
+  } })
+  assert.equal(first.status, 200, first.payload.error)
+  const second = await api('/api/stops', { method: 'POST', body: {
+    date: source, workflow: 'pushing', siteId: 'site-pinnacle', windowStart: '07:00', windowEnd: '09:30', operatorIds: ['op-3'],
+  } })
+  assert.equal(second.status, 200, second.payload.error)
+  assert.equal(second.payload.stop.windowStart, '07:00')
+  const sand = await api('/api/stops', { method: 'POST', body: {
+    date: source, workflow: 'sanding', siteId: 'site-cedar', windowStart: '08:00', windowEnd: '10:00', operatorIds: ['op-4'],
+  } })
+  assert.equal(sand.status, 200, sand.payload.error)
+  const kept = await api('/api/stops', { method: 'POST', body: {
+    date: dest, workflow: 'sanding', siteId: 'site-horizon', windowStart: '09:00', windowEnd: '11:00', operatorIds: ['op-4'],
+  } })
+  assert.equal(kept.status, 200, kept.payload.error)
+  const replaced = await api('/api/stops', { method: 'POST', body: {
+    date: dest, workflow: 'pushing', siteId: 'site-riverstone', windowStart: '06:30', windowEnd: '08:30', operatorIds: ['op-2'],
+  } })
+  assert.equal(replaced.status, 200, replaced.payload.error)
+  const missing = await api('/api/plan/copy-from', { method: 'POST', body: { date: dest, workflow: 'pushing', fromDate: empty } })
+  assert.equal(missing.status, 400)
+  assert.match(missing.payload.error, /no pushing stops/)
+  const still = await api('/api/plan?date=' + dest)
+  assert.equal(still.payload.stops.filter((stop) => stop.workflow === 'pushing').length, 1)
+  const copied = await api('/api/plan/copy-from', { method: 'POST', body: { date: dest, workflow: 'pushing', fromDate: source } })
+  assert.equal(copied.status, 200, copied.payload.error)
+  assert.deepEqual(copied.payload.stops.filter((stop) => stop.workflow === 'pushing').map((stop) => stop.siteId), ['site-northgate', 'site-pinnacle'])
+  assert.deepEqual(copied.payload.stops.filter((stop) => stop.workflow === 'sanding').map((stop) => stop.siteId), ['site-horizon'])
+  const sourcePlan = await api('/api/plan?date=' + source)
+  assert.equal(sourcePlan.payload.stops.filter((stop) => stop.workflow === 'sanding').length, 1)
+  const cleared = await api('/api/plan/clear', { method: 'POST', body: { date: dest, workflow: 'pushing' } })
+  assert.equal(cleared.status, 200, cleared.payload.error)
+  assert.equal(cleared.payload.stops.filter((stop) => stop.workflow === 'pushing').length, 0)
+  assert.equal(cleared.payload.stops.filter((stop) => stop.workflow === 'sanding').length, 1)
+  const catalog = await api('/api/catalog')
+  const site = catalog.payload.sites.find((item) => item.id === 'site-northgate')
+  const shorten = await api('/api/sites/site-northgate', { method: 'PATCH', body: { ...site, windowEnd: '06:00' } })
+  assert.equal(shorten.status, 200, shorten.payload.error)
+  const moved = await api('/api/stops/' + first.payload.stop.id, { method: 'PATCH', body: { operatorIds: ['op-2'] } })
+  assert.equal(moved.status, 200, moved.payload.error)
+  const retimed = await api('/api/plan?date=' + source)
+  const chain = retimed.payload.stops.filter((stop) => stop.workflow === 'pushing')
+  assert.equal(chain[0].windowEnd, '06:00')
+  assert.equal(chain[1].windowStart, '06:00')
+  const restoredSite = await api('/api/sites/site-northgate', { method: 'PATCH', body: { ...site, windowEnd: site.windowEnd } })
+  assert.equal(restoredSite.status, 200, restoredSite.payload.error)
+  const restored = await api('/api/stops/' + first.payload.stop.id, { method: 'PATCH', body: { operatorIds: ['op-2'] } })
+  assert.equal(restored.status, 200, restored.payload.error)
+  const back = await api('/api/plan?date=' + source)
+  assert.equal(back.payload.stops.filter((stop) => stop.workflow === 'pushing')[1].windowStart, '07:00')
+})
+
+test('a new site starts after the previous one, and an unknown duration is two hours', async () => {
+  const api = client()
+  await api('/api/auth/login', { method: 'POST', body: { email: 'dispatcher@kakwa.example', password: 'spruce-day-shift' } })
+  const created = await api('/api/sites', { method: 'POST', body: {
+    name: 'Bare Lot', address: '1 Bare St', phone: '',
+    windowStart: '', windowEnd: '', bylawEarliest: '',
+    area: '', defaultSand: '', hazards: '', notes: '',
+    pushTag: 'automatic', sandTag: 'off', haulTag: 'off',
+  } })
+  assert.equal(created.status, 200, created.payload.error)
+  const date = addDays(today, 11)
+  const armed = await api('/api/plan/start', { method: 'POST', body: { date, workflow: 'pushing', start: '05:00' } })
+  assert.equal(armed.status, 200, armed.payload.error)
+  const first = await api('/api/stops', { method: 'POST', body: {
+    date, workflow: 'pushing', siteId: created.payload.id, operatorIds: ['op-2'],
+  } })
+  assert.equal(first.status, 200, first.payload.error)
+  assert.equal(first.payload.stop.windowStart, '05:00')
+  assert.equal(first.payload.stop.windowEnd, '07:00')
+  const second = await api('/api/stops', { method: 'POST', body: {
+    date, workflow: 'pushing', siteId: 'site-pinnacle', operatorIds: ['op-3'],
+  } })
+  assert.equal(second.status, 200, second.payload.error)
+  assert.equal(second.payload.stop.windowStart, '07:00')
+  assert.equal(second.payload.stop.windowEnd, '09:30')
+  const shifted = await api('/api/plan/start', { method: 'POST', body: { date, workflow: 'pushing', start: '06:00' } })
+  assert.equal(shifted.status, 200, shifted.payload.error)
+  const chain = shifted.payload.stops.filter((stop) => stop.workflow === 'pushing')
+  assert.equal(chain[0].windowStart, '06:00')
+  assert.equal(chain[0].windowEnd, '08:00')
+  assert.equal(chain[1].windowStart, '08:00')
+  assert.equal(chain[1].windowEnd, '10:30')
 })

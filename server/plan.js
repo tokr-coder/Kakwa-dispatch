@@ -65,6 +65,7 @@ export function getPlan(db, date, shift = 'morning') {
     shift,
     day: day ? publicDay(db, day, settings) : null,
     stops: day ? stopsFor(db, day.id).map((stop) => publicStop(db, stop, settings)) : [],
+    starts: planStarts(db, day),
     workflows,
     settings: publicSettings(settings),
     hasPrevious: Boolean(previous),
@@ -99,9 +100,82 @@ function publicDay(db, day, settings) {
 
 export function stopsFor(db, dayId, workflow) {
   const rows = workflow
-    ? db.prepare('SELECT * FROM stops WHERE day_id = ? AND workflow = ? ORDER BY window_start, sort_order').all(dayId, workflow)
-    : db.prepare('SELECT * FROM stops WHERE day_id = ? ORDER BY workflow, window_start, sort_order').all(dayId)
+    ? db.prepare('SELECT * FROM stops WHERE day_id = ? AND workflow = ? ORDER BY sort_order, window_start').all(dayId, workflow)
+    : db.prepare('SELECT * FROM stops WHERE day_id = ? ORDER BY workflow, sort_order, window_start').all(dayId)
   return rows
+}
+
+function readPlanStart(db, dayId, workflow) {
+  const row = db.prepare('SELECT start_minute FROM plan_starts WHERE day_id = ? AND workflow = ?').get(dayId, workflow)
+  return row ? row.start_minute : null
+}
+
+function writePlanStart(db, dayId, workflow, start) {
+  db.prepare(`INSERT INTO plan_starts (day_id, workflow, start_minute) VALUES (?, ?, ?)
+    ON DUPLICATE KEY UPDATE start_minute = ?`).run(dayId, workflow, start, start)
+}
+
+function ensurePlanStart(db, dayId, workflow) {
+  const stored = readPlanStart(db, dayId, workflow)
+  if (stored != null) return stored
+  const first = stopsFor(db, dayId, workflow)[0]
+  if (!first) return null
+  writePlanStart(db, dayId, workflow, first.window_start)
+  return first.window_start
+}
+
+function planStarts(db, day) {
+  const starts = { pushing: '', sanding: '', hauling: '' }
+  if (!day) return starts
+  for (const workflow of Object.keys(starts)) {
+    const stored = readPlanStart(db, day.id, workflow)
+    const minute = stored != null ? stored : stopsFor(db, day.id, workflow)[0]?.window_start
+    starts[workflow] = minute == null ? '' : formatTime(minute)
+  }
+  return starts
+}
+
+const DEFAULT_STEP_MINUTES = 120
+const FALLBACK_START_MINUTE = 5 * 60
+
+function siteDuration(site) {
+  if (!site || site.window_start == null || site.window_end == null || site.window_end <= site.window_start) return null
+  return site.window_end - site.window_start
+}
+
+function knownDuration(workflow, site, buffers = {}) {
+  if (workflow === 'hauling') {
+    const total = (Number(buffers.load) || 0) + (Number(buffers.travel) || 0) + (Number(buffers.unload) || 0)
+    if (total > 0) return total
+  }
+  return siteDuration(site) ?? DEFAULT_STEP_MINUTES
+}
+
+function stepDuration(db, stop) {
+  const site = db.prepare('SELECT * FROM sites WHERE id = ?').get(stop.site_id)
+  return knownDuration(stop.workflow, site, {
+    load: stop.load_minutes,
+    travel: stop.travel_minutes,
+    unload: stop.unload_minutes,
+  })
+}
+
+function retimeFrom(db, dayId, workflow, fromSort, cursor) {
+  for (const stop of stopsFor(db, dayId, workflow)) {
+    if (stop.sort_order < fromSort) continue
+    const duration = stepDuration(db, stop)
+    const releaseOffset = stop.release_at == null ? null : stop.release_at - stop.window_start
+    const end = cursor + duration
+    const release = releaseOffset == null ? null : cursor + releaseOffset
+    db.prepare('UPDATE stops SET window_start = ?, window_end = ?, release_at = ? WHERE id = ?').run(cursor, end, release, stop.id)
+    cursor = end
+  }
+}
+
+function retimeWorkflow(db, dayId, workflow) {
+  const start = readPlanStart(db, dayId, workflow)
+  if (start == null) return
+  retimeFrom(db, dayId, workflow, 0, start)
 }
 
 function crewFor(db, stopId) {
@@ -278,12 +352,7 @@ export function createStop(db, input) {
   const site = db.prepare('SELECT * FROM sites WHERE id = ? AND active = 1').get(input.siteId)
   if (!site) throw new HttpError(400, 'Pick a site.')
   if (site[TAG[workflow.id]] === 'off') throw new HttpError(400, `${site.name} does not take ${workflow.label.toLowerCase()}.`)
-  const start = parseTime(input.windowStart)
-  let end = parseTime(input.windowEnd)
-  if (start == null) throw new HttpError(400, 'Enter a start time.')
-  if (site.bylaw_earliest != null && start < site.bylaw_earliest) {
-    throw new HttpError(400, `${site.name} cannot start before ${labelTime(site.bylaw_earliest)}.`)
-  }
+  const submittedStart = parseTime(input.windowStart)
   let travel = null
   let load = null
   let unload = null
@@ -297,9 +366,9 @@ export function createStop(db, input) {
     if (![travel, load, unload].every((value) => Number.isFinite(value) && value >= 0)) {
       throw new HttpError(400, 'Enter the travel time and the load and unload buffers.')
     }
-    end = start + load + travel + unload
   }
-  if (end == null || end <= start) throw new HttpError(400, 'The end time has to be after the start.')
+  const duration = knownDuration(workflow.id, site, { load, travel, unload })
+  if (duration <= 0) throw new HttpError(400, 'The end time has to be after the start.')
   const releaseAt = parseTime(input.releaseAt)
   if (input.releaseAt && releaseAt == null) throw new HttpError(400, 'Enter the leave time as HH:MM.')
   const operatorIds = [...new Set(input.operatorIds || [])]
@@ -314,13 +383,19 @@ export function createStop(db, input) {
     throw new HttpError(400, `${site.name} is already on this ${workflow.label.toLowerCase()} plan.`)
   }
   const stopId = randomUUID()
+  const existingStops = stopsFor(db, day.id, workflow.id)
   const sort = (db.prepare('SELECT COALESCE(MAX(sort_order), 0) AS value FROM stops WHERE day_id = ? AND workflow = ?').get(day.id, workflow.id).value) + 1
+  const previous = existingStops[existingStops.length - 1]
+  let start = previous ? previous.window_end : readPlanStart(db, day.id, workflow.id)
+  if (!previous && start == null) start = site.window_start != null ? site.window_start : submittedStart
+  if (start == null) start = FALLBACK_START_MINUTE
   db.exec('BEGIN')
   try {
+    if (!previous) writePlanStart(db, day.id, workflow.id, start)
     db.prepare(`INSERT INTO stops
       (id, day_id, workflow, site_id, from_site_id, sort_order, window_start, window_end, release_at, status, travel_minutes, load_minutes, unload_minutes, overrun_minutes)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'planned', ?, ?, ?, 0)`).run(
-      stopId, day.id, workflow.id, site.id, fromSite?.id || null, sort, start, end, releaseAt, travel, load, unload,
+      stopId, day.id, workflow.id, site.id, fromSite?.id || null, sort, start, start + duration, releaseAt, travel, load, unload,
     )
     operatorIds.forEach((operatorId, index) => {
       const operator = db.prepare('SELECT * FROM operators WHERE id = ? AND active = 1').get(operatorId)
@@ -331,6 +406,7 @@ export function createStop(db, input) {
         randomUUID(), stopId, operatorId, machineId, index + 1,
       )
     })
+    if (!day.trigger_result) retimeFrom(db, day.id, workflow.id, sort, start)
     const message = conflictMessage(db, day.id)
     if (message) throw new HttpError(400, message)
     db.exec('COMMIT')
@@ -350,16 +426,11 @@ export function updateStop(db, id, input) {
   if (day.trigger_result) throw new HttpError(400, 'The day has started.')
   const workflow = workflowById(existing.workflow)
   const site = db.prepare('SELECT * FROM sites WHERE id = ?').get(existing.site_id)
-  const start = parseTime(input.windowStart)
-  let end = parseTime(input.windowEnd)
-  if (start == null) throw new HttpError(400, 'Enter a start time.')
-  if (site.bylaw_earliest != null && start < site.bylaw_earliest) {
-    throw new HttpError(400, `${site.name} cannot start before ${labelTime(site.bylaw_earliest)}.`)
-  }
   let travel = existing.travel_minutes
   let load = existing.load_minutes
   let unload = existing.unload_minutes
   let fromSiteId = existing.from_site_id
+  let duration = knownDuration(existing.workflow, site)
   if (workflow.id === 'hauling') {
     const fromSite = db.prepare('SELECT * FROM sites WHERE id = ? AND active = 1').get(input.fromSiteId || existing.from_site_id)
     if (!fromSite) throw new HttpError(400, 'Pick the site the truck leaves.')
@@ -370,9 +441,9 @@ export function updateStop(db, id, input) {
     if (![travel, load, unload].every((value) => Number.isFinite(value) && value >= 0)) {
       throw new HttpError(400, 'Enter the travel time and the load and unload buffers.')
     }
-    end = start + load + travel + unload
+    duration = load + travel + unload
   }
-  if (end == null || end <= start) throw new HttpError(400, 'The end time has to be after the start.')
+  if (duration <= 0) throw new HttpError(400, 'The end time has to be after the start.')
   const releaseAt = input.releaseAt ? parseTime(input.releaseAt) : null
   if (input.releaseAt && releaseAt == null) throw new HttpError(400, 'Enter the leave time as HH:MM.')
   const operatorIds = [...new Set(input.operatorIds || [])]
@@ -384,8 +455,8 @@ export function updateStop(db, id, input) {
   }
   db.exec('BEGIN')
   try {
-    db.prepare(`UPDATE stops SET from_site_id = ?, window_start = ?, window_end = ?, release_at = ?, travel_minutes = ?, load_minutes = ?, unload_minutes = ? WHERE id = ?`).run(
-      fromSiteId, start, end, releaseAt, travel, load, unload, existing.id,
+    db.prepare(`UPDATE stops SET from_site_id = ?, window_end = ?, release_at = ?, travel_minutes = ?, load_minutes = ?, unload_minutes = ? WHERE id = ?`).run(
+      fromSiteId, existing.window_start + duration, releaseAt, travel, load, unload, existing.id,
     )
     db.prepare('DELETE FROM crew WHERE stop_id = ?').run(existing.id)
     operatorIds.forEach((operatorId, index) => {
@@ -397,6 +468,8 @@ export function updateStop(db, id, input) {
         randomUUID(), existing.id, operatorId, machineId, index + 1,
       )
     })
+    ensurePlanStart(db, day.id, existing.workflow)
+    retimeWorkflow(db, day.id, existing.workflow)
     const message = conflictMessage(db, day.id)
     if (message) throw new HttpError(400, message)
     db.exec('COMMIT')
@@ -469,15 +542,22 @@ export function conflictMessage(db, dayId) {
 
 export function moveStop(db, stopId, direction) {
   const stop = mustStop(db, stopId)
+  const day = db.prepare('SELECT * FROM days WHERE id = ?').get(stop.day_id)
   const siblings = stopsFor(db, stop.day_id, stop.workflow)
   const index = siblings.findIndex((item) => item.id === stopId)
   const next = index + direction
   if (next < 0 || next >= siblings.length) throw new HttpError(400, 'That stop is already at the end of the list.')
   const other = siblings[next]
-  const snapshot = [stop, other].map((item) => ({ ...item }))
+  const snapshot = stopsFor(db, stop.day_id, stop.workflow).map((item) => ({ ...item }))
+  const startSnapshot = readPlanStart(db, stop.day_id, stop.workflow)
   db.exec('BEGIN')
   try {
-    if (stop.workflow === 'hauling') swapDepartures(db, stop, other)
+    if (!day.trigger_result) {
+      ensurePlanStart(db, stop.day_id, stop.workflow)
+      db.prepare('UPDATE stops SET sort_order = ? WHERE id = ?').run(other.sort_order, stop.id)
+      db.prepare('UPDATE stops SET sort_order = ? WHERE id = ?').run(stop.sort_order, other.id)
+      retimeWorkflow(db, stop.day_id, stop.workflow)
+    } else if (stop.workflow === 'hauling') swapDepartures(db, stop, other)
     else swapWindows(db, stop, other)
     const message = conflictMessage(db, stop.day_id)
     if (message) throw new HttpError(400, message)
@@ -485,8 +565,12 @@ export function moveStop(db, stopId, direction) {
   } catch (error) {
     db.exec('ROLLBACK')
     for (const item of snapshot) {
-      db.prepare('UPDATE stops SET window_start = ?, window_end = ?, sort_order = ? WHERE id = ?').run(item.window_start, item.window_end, item.sort_order, item.id)
+      db.prepare('UPDATE stops SET window_start = ?, window_end = ?, release_at = ?, sort_order = ? WHERE id = ?').run(
+        item.window_start, item.window_end, item.release_at, item.sort_order, item.id,
+      )
     }
+    if (startSnapshot == null) db.prepare('DELETE FROM plan_starts WHERE day_id = ? AND workflow = ?').run(stop.day_id, stop.workflow)
+    else writePlanStart(db, stop.day_id, stop.workflow, startSnapshot)
     throw error
   }
   return publicStop(db, mustStop(db, stopId))
@@ -507,8 +591,92 @@ function swapDepartures(db, a, b) {
 export function removeStop(db, stopId) {
   const stop = mustStop(db, stopId)
   if (stop.status !== 'planned') throw new HttpError(400, 'That stop has already been released. Move it instead of deleting it.')
+  const day = db.prepare('SELECT * FROM days WHERE id = ?').get(stop.day_id)
+  if (!day?.trigger_result) ensurePlanStart(db, stop.day_id, stop.workflow)
   db.prepare('DELETE FROM crew WHERE stop_id = ?').run(stopId)
   db.prepare('DELETE FROM stops WHERE id = ?').run(stopId)
+  if (!day?.trigger_result) retimeWorkflow(db, stop.day_id, stop.workflow)
+}
+
+export function setPlanStart(db, date, shift, workflowId, value) {
+  const workflow = workflowById(workflowId)
+  if (!workflow) throw new HttpError(400, 'Unknown workflow.')
+  const start = parseTime(value)
+  if (start == null) throw new HttpError(400, 'Enter a start time.')
+  shift = shiftOf(shift)
+  const day = ensureDay(db, date, shift)
+  if (day.trigger_result) throw new HttpError(400, 'The day has started.')
+  db.exec('BEGIN')
+  try {
+    writePlanStart(db, day.id, workflow.id, start)
+    retimeWorkflow(db, day.id, workflow.id)
+    const message = conflictMessage(db, day.id)
+    if (message) throw new HttpError(400, message)
+    db.exec('COMMIT')
+  } catch (error) {
+    db.exec('ROLLBACK')
+    throw error
+  }
+  return getPlan(db, date, shift)
+}
+
+export function clearWorkflow(db, date, shift, workflowId) {
+  const workflow = workflowById(workflowId)
+  if (!workflow) throw new HttpError(400, 'Unknown workflow.')
+  shift = shiftOf(shift)
+  const day = findDay(db, date, shift)
+  if (!day) return getPlan(db, date, shift)
+  if (day.trigger_result) throw new HttpError(400, 'The day has started.')
+  const stops = stopsFor(db, day.id, workflow.id)
+  db.exec('BEGIN')
+  try {
+    for (const stop of stops) db.prepare('DELETE FROM crew WHERE stop_id = ?').run(stop.id)
+    db.prepare('DELETE FROM stops WHERE day_id = ? AND workflow = ?').run(day.id, workflow.id)
+    db.prepare('DELETE FROM plan_starts WHERE day_id = ? AND workflow = ?').run(day.id, workflow.id)
+    db.exec('COMMIT')
+  } catch (error) {
+    db.exec('ROLLBACK')
+    throw error
+  }
+  return getPlan(db, date, shift)
+}
+
+export function copyWorkflowFromDate(db, date, shift, workflowId, fromDate) {
+  const workflow = workflowById(workflowId)
+  if (!workflow) throw new HttpError(400, 'Unknown workflow.')
+  shift = shiftOf(shift)
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(fromDate || '')) throw new HttpError(400, 'Pick a date.')
+  const source = findDay(db, fromDate, shift)
+  const sourceStops = source ? stopsFor(db, source.id, workflow.id) : []
+  if (!sourceStops.length) throw new HttpError(400, `That date has no ${workflow.label.toLowerCase()} stops.`)
+  const day = ensureDay(db, date, shift)
+  if (day.trigger_result) throw new HttpError(400, 'The day has started.')
+  const current = stopsFor(db, day.id, workflow.id)
+  db.exec('BEGIN')
+  try {
+    for (const stop of current) db.prepare('DELETE FROM crew WHERE stop_id = ?').run(stop.id)
+    db.prepare('DELETE FROM stops WHERE day_id = ? AND workflow = ?').run(day.id, workflow.id)
+    sourceStops.forEach((stop, index) => {
+      const id = randomUUID()
+      db.prepare(`INSERT INTO stops
+        (id, day_id, workflow, site_id, from_site_id, sort_order, window_start, window_end, release_at, status, travel_minutes, load_minutes, unload_minutes, driver_note, overrun_minutes)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'planned', ?, ?, ?, ?, 0)`).run(
+        id, day.id, stop.workflow, stop.site_id, stop.from_site_id, index + 1, stop.window_start, stop.window_end, stop.release_at,
+        stop.travel_minutes, stop.load_minutes, stop.unload_minutes, stop.driver_note,
+      )
+      for (const seat of crewFor(db, stop.id)) {
+        db.prepare('INSERT INTO crew (id, stop_id, operator_id, machine_id, sort_order) VALUES (?, ?, ?, ?, ?)').run(
+          randomUUID(), id, seat.operator_id, seat.machine_id, seat.sort_order,
+        )
+      }
+    })
+    writePlanStart(db, day.id, workflow.id, sourceStops[0].window_start)
+    db.exec('COMMIT')
+  } catch (error) {
+    db.exec('ROLLBACK')
+    throw error
+  }
+  return getPlan(db, date, shift)
 }
 
 export function setNote(db, stopId, note) {
