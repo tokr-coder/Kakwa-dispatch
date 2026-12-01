@@ -84,7 +84,7 @@ const SCHEMA = [
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
   `CREATE TABLE IF NOT EXISTS sites (
   id VARCHAR(64) NOT NULL,
-  client_id VARCHAR(64) NOT NULL,
+  client_id VARCHAR(64),
   name VARCHAR(191) NOT NULL,
   address VARCHAR(255),
   phone VARCHAR(64),
@@ -227,6 +227,11 @@ function migrate(db) {
   if (siteColumns.length && !siteColumns.includes('phone')) {
     db.exec('ALTER TABLE sites ADD COLUMN phone VARCHAR(64)')
   }
+  const clientColumn = db.prepare(
+    `SELECT IS_NULLABLE AS nullable FROM information_schema.COLUMNS
+     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'sites' AND COLUMN_NAME = 'client_id'`,
+  ).get()
+  if (clientColumn?.nullable === 'NO') db.exec('ALTER TABLE sites MODIFY client_id VARCHAR(64) NULL')
   const installed = db.prepare('SELECT COUNT(*) AS total FROM users').get()
   if (Number(installed.total) > 0 && !db.prepare('SELECT `value` FROM settings WHERE `key` = ?').get('job_edge_notify')) {
     db.prepare('INSERT INTO settings (`key`, `value`) VALUES (?, ?)').run('job_edge_notify', 'silent')

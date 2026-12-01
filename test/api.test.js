@@ -304,3 +304,72 @@ test('a new site starts after the previous one, and an unknown duration is two h
   assert.equal(chain[1].windowStart, '08:00')
   assert.equal(chain[1].windowEnd, '10:30')
 })
+
+test('a site and a plan stop save with no client', async () => {
+  const api = client()
+  await api('/api/auth/login', { method: 'POST', body: { email: 'dispatcher@kakwa.example', password: 'spruce-day-shift' } })
+  const created = await api('/api/sites', { method: 'POST', body: {
+    name: 'No Client Lot', address: '9 None St', phone: '780-555-0199',
+    windowStart: '05:00', windowEnd: '07:00', bylawEarliest: '',
+    area: '', defaultSand: '', hazards: '', notes: '',
+    pushTag: 'automatic', sandTag: 'off', haulTag: 'off',
+  } })
+  assert.equal(created.status, 200, created.payload.error)
+  assert.equal(created.payload.clientId, '')
+  const missing = await api('/api/sites/' + created.payload.id, { method: 'PATCH', body: {
+    ...created.payload, clientId: 'missing-client', name: 'No Client Lot',
+  } })
+  assert.equal(missing.status, 200, missing.payload.error)
+  assert.equal(missing.payload.clientId, '')
+  const date = addDays(today, 12)
+  const added = await api('/api/stops', { method: 'POST', body: {
+    date, workflow: 'pushing', siteId: created.payload.id, operatorIds: ['op-2'],
+  } })
+  assert.equal(added.status, 200, added.payload.error)
+  const plan = await api('/api/plan?date=' + date)
+  assert.equal(plan.status, 200, plan.payload.error)
+  assert.equal(plan.payload.stops[0].siteName, 'No Client Lot')
+  const saved = await api('/api/stops/' + added.payload.stop.id, { method: 'PATCH', body: { operatorIds: ['op-2'] } })
+  assert.equal(saved.status, 200, saved.payload.error)
+  assert.equal(saved.payload.stop.clientName, '')
+})
+
+test('copy offers only the last five dates that have stops for that plan', async () => {
+  const api = client()
+  await api('/api/auth/login', { method: 'POST', body: { email: 'dispatcher@kakwa.example', password: 'spruce-day-shift' } })
+  const pushingDates = [20, 21, 22, 23, 24, 25].map((offset) => addDays(today, offset))
+  for (const date of pushingDates) {
+    const added = await api('/api/stops', { method: 'POST', body: {
+      date, workflow: 'pushing', siteId: 'site-northgate', operatorIds: ['op-2'],
+    } })
+    assert.equal(added.status, 200, added.payload.error)
+  }
+  const sandOnly = addDays(today, 26)
+  const sand = await api('/api/stops', { method: 'POST', body: {
+    date: sandOnly, workflow: 'sanding', siteId: 'site-cedar', operatorIds: ['op-4'],
+  } })
+  assert.equal(sand.status, 200, sand.payload.error)
+  const night = await api('/api/stops', { method: 'POST', body: {
+    date: addDays(today, 25), shift: 'night', workflow: 'pushing', siteId: 'site-horizon', operatorIds: ['op-3'],
+  } })
+  assert.equal(night.status, 200, night.payload.error)
+  const none = await api('/api/plan?date=2020-01-01')
+  assert.deepEqual(none.payload.copyDates, { pushing: [], sanding: [], hauling: [] })
+  const dest = addDays(today, 30)
+  const kept = await api('/api/stops', { method: 'POST', body: {
+    date: dest, workflow: 'sanding', siteId: 'site-horizon', operatorIds: ['op-4'],
+  } })
+  assert.equal(kept.status, 200, kept.payload.error)
+  const plan = await api('/api/plan?date=' + dest)
+  assert.deepEqual(plan.payload.copyDates.pushing, [...pushingDates].reverse().slice(0, 5))
+  assert.equal(plan.payload.copyDates.pushing.includes(sandOnly), false)
+  assert.equal(plan.payload.copyDates.pushing.includes(pushingDates[0]), false)
+  assert.equal(plan.payload.copyDates.sanding[0], sandOnly)
+  assert.equal(plan.payload.copyDates.hauling.includes(sandOnly), false)
+  const copied = await api('/api/plan/copy-from', { method: 'POST', body: {
+    date: dest, workflow: 'pushing', fromDate: pushingDates[5],
+  } })
+  assert.equal(copied.status, 200, copied.payload.error)
+  assert.deepEqual(copied.payload.stops.filter((stop) => stop.workflow === 'pushing').map((stop) => stop.siteId), ['site-northgate'])
+  assert.deepEqual(copied.payload.stops.filter((stop) => stop.workflow === 'sanding').map((stop) => stop.siteId), ['site-horizon'])
+})

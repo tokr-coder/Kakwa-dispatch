@@ -66,6 +66,11 @@ export function getPlan(db, date, shift = 'morning') {
     day: day ? publicDay(db, day, settings) : null,
     stops: day ? stopsFor(db, day.id).map((stop) => publicStop(db, stop, settings)) : [],
     starts: planStarts(db, day),
+    copyDates: {
+      pushing: recentSourceDates(db, date, shift, 'pushing'),
+      sanding: recentSourceDates(db, date, shift, 'sanding'),
+      hauling: recentSourceDates(db, date, shift, 'hauling'),
+    },
     workflows,
     settings: publicSettings(settings),
     hasPrevious: Boolean(previous),
@@ -74,6 +79,16 @@ export function getPlan(db, date, shift = 'morning') {
       label: formatMeasure('sand', yards, settings.units),
     })),
   }
+}
+
+function recentSourceDates(db, date, shift, workflow) {
+  return db.prepare(`SELECT days.work_date AS work_date
+    FROM days
+    JOIN stops ON stops.day_id = days.id
+    WHERE days.shift = ? AND stops.workflow = ? AND days.work_date < ?
+    GROUP BY days.work_date
+    ORDER BY days.work_date DESC
+    LIMIT 5`).all(shift, workflow, date).map((row) => row.work_date)
 }
 
 function publicSettings(settings) {
@@ -191,15 +206,15 @@ function crewFor(db, stopId) {
 export function publicStop(db, stop, settings = getSettings(db)) {
   const site = db.prepare('SELECT * FROM sites WHERE id = ?').get(stop.site_id)
   const from = stop.from_site_id ? db.prepare('SELECT * FROM sites WHERE id = ?').get(stop.from_site_id) : null
-  const client = db.prepare('SELECT * FROM clients WHERE id = ?').get(site.client_id)
+  const client = clientFor(db, site)
   return {
     id: stop.id,
     workflow: stop.workflow,
     siteId: site.id,
     siteName: site.name,
     address: site.address,
-    clientName: client.name,
-    billing: client.billing,
+    clientName: client?.name || '',
+    billing: client?.billing || '',
     windowStart: formatTime(stop.window_start),
     windowEnd: formatTime(stop.window_end),
     windowLabel: `${labelTime(stop.window_start)}–${labelTime(stop.window_end)}`,
@@ -1085,7 +1100,7 @@ export function listTickets(db, date, shift = 'morning') {
 export function publicTicket(db, ticket) {
   const settings = getSettings(db)
   const site = db.prepare('SELECT * FROM sites WHERE id = ?').get(ticket.site_id)
-  const client = db.prepare('SELECT * FROM clients WHERE id = ?').get(site.client_id)
+  const client = clientFor(db, site)
   const day = db.prepare('SELECT * FROM days WHERE id = ?').get(ticket.day_id)
   const stints = db.prepare(`SELECT meter_stints.*, machines.code FROM meter_stints
     JOIN machines ON machines.id = meter_stints.machine_id WHERE ticket_id = ?`).all(ticket.id)
@@ -1096,19 +1111,19 @@ export function publicTicket(db, ticket) {
     WHERE crew.stop_id = ?
     ORDER BY crew.sort_order`).all(ticket.stop_id)
   const hours = hoursBetween(ticket.clock_in, ticket.clock_out) + hoursBetween(ticket.clock_in_2, ticket.clock_out_2)
-  const flatPush = ticket.workflow === 'pushing' && client.billing === 'flat'
+  const flatPush = ticket.workflow === 'pushing' && client?.billing === 'flat'
   return {
     id: ticket.id,
-    occurrenceId: `${day.work_date}:${site.id}:${ticket.workflow}`,
+    occurrenceId: `${day.work_date}:${site?.id || ''}:${ticket.workflow}`,
     billableOccurrences: flatPush ? 1 : 0,
     billingNote: flatPush
       ? 'One billable occurrence for this site today, however many loaders worked it.'
-      : client.billing === 'hourly'
+      : client?.billing === 'hourly'
         ? 'Hourly client. Hours are the record. This is not a flat-rate occurrence.'
         : 'This visit is recorded. It is not a second flat-rate occurrence.',
     date: day.work_date,
-    clientName: client.name,
-    siteName: site.name,
+    clientName: client?.name || site?.name || '',
+    siteName: site?.name || '',
     workflow: ticket.workflow,
     clockIn: ticket.clock_in,
     clockOut: ticket.clock_out,
@@ -1256,11 +1271,16 @@ export function publicClient(row) {
   }
 }
 
+function clientFor(db, site) {
+  if (!site?.client_id) return null
+  return db.prepare('SELECT * FROM clients WHERE id = ?').get(site.client_id) || null
+}
+
 export function publicSite(db, row, settings = getSettings(db)) {
-  const client = db.prepare('SELECT * FROM clients WHERE id = ?').get(row.client_id)
+  const client = clientFor(db, row)
   return {
     id: row.id,
-    clientId: row.client_id,
+    clientId: row.client_id || '',
     clientName: client?.name || '',
     name: row.name,
     address: row.address || '',
@@ -1356,18 +1376,26 @@ export function archiveClient(db, id) {
   db.prepare('UPDATE sites SET active = 0 WHERE client_id = ?').run(id)
 }
 
+function linkedClientId(db, input, id) {
+  const requested = String(input.clientId || '').trim()
+  if (requested && db.prepare('SELECT id FROM clients WHERE id = ?').get(requested)) return requested
+  if (!id) return null
+  const existing = db.prepare('SELECT client_id AS id FROM sites WHERE id = ?').get(id)?.id
+  if (existing && db.prepare('SELECT id FROM clients WHERE id = ?').get(existing)) return existing
+  return null
+}
+
 export function saveSite(db, input, id) {
   const settings = getSettings(db)
   if (!input.name?.trim()) throw new HttpError(400, 'Enter the site name.')
-  if (!input.clientId && id) input.clientId = db.prepare('SELECT client_id AS id FROM sites WHERE id = ?').get(id)?.id
-  if (!input.clientId) input.clientId = saveClient(db, { name: input.name.trim(), billing: 'flat' }).id
+  const clientId = linkedClientId(db, input, id)
   for (const key of ['pushTag', 'sandTag', 'haulTag']) {
     if (!['automatic', 'on_call', 'off'].includes(input[key])) throw new HttpError(400, 'Set each service to automatic, on call, or not offered.')
   }
   const area = input.area === '' || input.area == null ? null : fromDisplay('area', Number(input.area), settings.units)
   const sand = input.defaultSand === '' || input.defaultSand == null ? null : fromDisplay('sand', Number(input.defaultSand), settings.units)
   const values = [
-    input.clientId, input.name.trim(), input.address || '', input.phone || '', input.pushTag, input.sandTag, input.haulTag,
+    clientId, input.name.trim(), input.address || '', input.phone || '', input.pushTag, input.sandTag, input.haulTag,
     parseTime(input.windowStart), parseTime(input.windowEnd), parseTime(input.bylawEarliest),
     input.hazards || '', area, input.notes || '', sand,
   ]

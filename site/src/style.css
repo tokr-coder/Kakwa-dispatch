@@ -193,6 +193,18 @@ body.signed-in .menu-btn { display: inline-flex; }
   font-size: 1rem;
 }
 
+.copy-dialog {
+  width: min(100% - 24px, 28rem);
+  max-height: calc(100% - 24px);
+  overflow: auto;
+  margin: auto;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 16px;
+  background: white;
+  color: var(--ink);
+}
+.copy-dialog::backdrop { background: rgba(20, 40, 30, 0.45); }
 .stack, .steps, .crew { display: flex; flex-direction: column; gap: 10px; }
 .steps, .crew { list-style: none; padding: 0; }
 .card, .tap {

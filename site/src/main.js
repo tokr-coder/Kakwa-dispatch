@@ -188,10 +188,10 @@ function recover() {
   })
 }
 
-function planName() {
-  if (!state.date || state.date === state.today) return 'Today'
-  const [year, month, day] = state.date.split('-').map(Number)
-  if (!year || !month || !day) return state.date
+function namedDate(iso) {
+  if (!iso || iso === state.today) return 'Today'
+  const [year, month, day] = iso.split('-').map(Number)
+  if (!year || !month || !day) return iso
   const todayYear = Number(String(state.today || '').slice(0, 4))
   return new Intl.DateTimeFormat('en-US', {
     timeZone: 'UTC',
@@ -200,6 +200,10 @@ function planName() {
     day: 'numeric',
     year: year === todayYear ? undefined : 'numeric',
   }).format(new Date(Date.UTC(year, month - 1, day)))
+}
+
+function planName() {
+  return namedDate(state.date)
 }
 
 function shiftBar() {
@@ -229,13 +233,19 @@ async function home() {
 }
 
 function planTools(workflow, plan) {
-  return `<label class="field"><span>Starts at</span><input type="time" data-act="plan-start" data-workflow="${esc(workflow)}" value="${esc(plan.starts?.[workflow] || '')}"></label>
-    <button class="tap" type="button" data-act="clear-plan" data-workflow="${esc(workflow)}"><span class="tap-title">Clear Plan</span><span class="muted">Clears this plan only.</span></button>
-    <form class="stack" data-form="copy-plan-from">
-      <input type="hidden" name="workflow" value="${esc(workflow)}">
-      <label class="field"><span>Copy from date</span><input name="fromDate" type="date" required></label>
-      <button class="primary" type="submit">Copy from Date</button>
-    </form>`
+  const empty = !plan.stops.some((stop) => stop.workflow === workflow)
+  const dates = empty ? (plan.copyDates?.[workflow] || []) : []
+  const copy = dates.length ? `<button class="tap" type="button" data-act="open-copy"><span class="tap-title">Copy From</span></button>
+    <dialog class="copy-dialog">
+      <div class="stack">
+        <p class="kicker">Copy from date</p>
+        ${dates.map((date) => `<button type="button" class="tap" data-act="copy-plan-date" data-workflow="${esc(workflow)}" data-date="${esc(date)}"><span class="tap-title">${esc(namedDate(date))}</span></button>`).join('')}
+        <button class="back" type="button" data-act="close-copy">Cancel</button>
+      </div>
+    </dialog>` : ''
+  const clear = empty ? '' : `<button class="tap" type="button" data-act="clear-plan" data-workflow="${esc(workflow)}"><span class="tap-title">Clear Plan</span><span class="muted">Clears this plan only.</span></button>`
+  return `${copy}${clear}
+    <label class="field"><span>Starts at</span><input type="time" data-act="plan-start" data-workflow="${esc(workflow)}" value="${esc(plan.starts?.[workflow] || '')}"></label>`
 }
 
 function previewPlacement(workflow, duration, site) {
@@ -1194,11 +1204,17 @@ const actions = {
     state.plan = result.payload
     go(`#/plan/${button.dataset.workflow}`, 'Plan cleared.')
   },
-  async 'copy-plan-from'(data) {
-    const result = await api('/api/plan/copy-from', { method: 'POST', body: { date: state.date, shift: state.shift, workflow: data.workflow, fromDate: data.fromDate } })
+  'open-copy'() {
+    document.querySelector('.copy-dialog')?.showModal()
+  },
+  'close-copy'() {
+    document.querySelector('.copy-dialog')?.close()
+  },
+  async 'copy-plan-date'(button) {
+    const result = await api('/api/plan/copy-from', { method: 'POST', body: { date: state.date, shift: state.shift, workflow: button.dataset.workflow, fromDate: button.dataset.date } })
     if (result.status !== 200) return fail(result.payload.error)
     state.plan = result.payload
-    go(`#/plan/${data.workflow}`, 'Copied that plan.')
+    go(`#/plan/${button.dataset.workflow}`, 'Copied that plan.')
   },
   'toggle-operator'(button) {
     const id = button.dataset.id
@@ -1320,7 +1336,6 @@ const actions = {
         defaultSand: data.defaultSand,
         hazards: data.hazards,
         notes: data.notes,
-        clientId: state.form.clientId,
         pushTag: state.form.pushTag,
         sandTag: state.form.sandTag,
         haulTag: state.form.haulTag,
