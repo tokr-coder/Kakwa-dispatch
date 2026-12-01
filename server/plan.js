@@ -344,6 +344,72 @@ export function createStop(db, input) {
   }
 }
 
+export function updateStop(db, id, input) {
+  const existing = mustStop(db, id)
+  const day = db.prepare('SELECT * FROM days WHERE id = ?').get(existing.day_id)
+  if (day.trigger_result) throw new HttpError(400, 'The day has started.')
+  const workflow = workflowById(existing.workflow)
+  const site = db.prepare('SELECT * FROM sites WHERE id = ?').get(existing.site_id)
+  const start = parseTime(input.windowStart)
+  let end = parseTime(input.windowEnd)
+  if (start == null) throw new HttpError(400, 'Enter a start time.')
+  if (site.bylaw_earliest != null && start < site.bylaw_earliest) {
+    throw new HttpError(400, `${site.name} cannot start before ${labelTime(site.bylaw_earliest)}.`)
+  }
+  let travel = existing.travel_minutes
+  let load = existing.load_minutes
+  let unload = existing.unload_minutes
+  let fromSiteId = existing.from_site_id
+  if (workflow.id === 'hauling') {
+    const fromSite = db.prepare('SELECT * FROM sites WHERE id = ? AND active = 1').get(input.fromSiteId || existing.from_site_id)
+    if (!fromSite) throw new HttpError(400, 'Pick the site the truck leaves.')
+    fromSiteId = fromSite.id
+    travel = Number(input.travelMinutes)
+    load = Number(input.loadMinutes)
+    unload = Number(input.unloadMinutes)
+    if (![travel, load, unload].every((value) => Number.isFinite(value) && value >= 0)) {
+      throw new HttpError(400, 'Enter the travel time and the load and unload buffers.')
+    }
+    end = start + load + travel + unload
+  }
+  if (end == null || end <= start) throw new HttpError(400, 'The end time has to be after the start.')
+  const releaseAt = input.releaseAt ? parseTime(input.releaseAt) : null
+  if (input.releaseAt && releaseAt == null) throw new HttpError(400, 'Enter the leave time as HH:MM.')
+  const operatorIds = [...new Set(input.operatorIds || [])]
+  if (!operatorIds.length) throw new HttpError(400, 'Pick at least one operator.')
+  const settings = getSettings(db)
+  const machines = { ...(input.machines || {}) }
+  if (!settings.machineAssignment) {
+    for (const operatorId of operatorIds) machines[operatorId] = null
+  }
+  db.exec('BEGIN')
+  try {
+    db.prepare(`UPDATE stops SET from_site_id = ?, window_start = ?, window_end = ?, release_at = ?, travel_minutes = ?, load_minutes = ?, unload_minutes = ? WHERE id = ?`).run(
+      fromSiteId, start, end, releaseAt, travel, load, unload, existing.id,
+    )
+    db.prepare('DELETE FROM crew WHERE stop_id = ?').run(existing.id)
+    operatorIds.forEach((operatorId, index) => {
+      const operator = db.prepare('SELECT * FROM operators WHERE id = ? AND active = 1').get(operatorId)
+      if (!operator) throw new HttpError(400, 'That operator is not on the crew list.')
+      const machineId = machines[operatorId] || null
+      if (machineId) assertMachineFits(db, machineId, workflow.id)
+      db.prepare('INSERT INTO crew (id, stop_id, operator_id, machine_id, sort_order) VALUES (?, ?, ?, ?, ?)').run(
+        randomUUID(), existing.id, operatorId, machineId, index + 1,
+      )
+    })
+    const message = conflictMessage(db, day.id)
+    if (message) throw new HttpError(400, message)
+    db.exec('COMMIT')
+  } catch (error) {
+    db.exec('ROLLBACK')
+    throw error
+  }
+  return {
+    stop: publicStop(db, db.prepare('SELECT * FROM stops WHERE id = ?').get(existing.id)),
+    warning: pairingWarning(db, operatorIds),
+  }
+}
+
 function assertMachineFits(db, machineId, workflow) {
   const machine = db.prepare('SELECT * FROM machines WHERE id = ? AND active = 1').get(machineId)
   if (!machine) throw new HttpError(400, 'That machine is not in the fleet.')
@@ -1030,6 +1096,7 @@ export function publicSite(db, row, settings = getSettings(db)) {
     clientName: client?.name || '',
     name: row.name,
     address: row.address || '',
+    phone: row.phone || '',
     pushTag: row.push_tag,
     sandTag: row.sand_tag,
     haulTag: row.haul_tag,
@@ -1124,25 +1191,26 @@ export function archiveClient(db, id) {
 export function saveSite(db, input, id) {
   const settings = getSettings(db)
   if (!input.name?.trim()) throw new HttpError(400, 'Enter the site name.')
-  if (!input.clientId) throw new HttpError(400, 'Pick a client.')
+  if (!input.clientId && id) input.clientId = db.prepare('SELECT client_id AS id FROM sites WHERE id = ?').get(id)?.id
+  if (!input.clientId) input.clientId = saveClient(db, { name: input.name.trim(), billing: 'flat' }).id
   for (const key of ['pushTag', 'sandTag', 'haulTag']) {
     if (!['automatic', 'on_call', 'off'].includes(input[key])) throw new HttpError(400, 'Set each service to automatic, on call, or not offered.')
   }
   const area = input.area === '' || input.area == null ? null : fromDisplay('area', Number(input.area), settings.units)
   const sand = input.defaultSand === '' || input.defaultSand == null ? null : fromDisplay('sand', Number(input.defaultSand), settings.units)
   const values = [
-    input.clientId, input.name.trim(), input.address || '', input.pushTag, input.sandTag, input.haulTag,
+    input.clientId, input.name.trim(), input.address || '', input.phone || '', input.pushTag, input.sandTag, input.haulTag,
     parseTime(input.windowStart), parseTime(input.windowEnd), parseTime(input.bylawEarliest),
     input.hazards || '', area, input.notes || '', sand,
   ]
   if (id) {
-    db.prepare(`UPDATE sites SET client_id = ?, name = ?, address = ?, push_tag = ?, sand_tag = ?, haul_tag = ?, window_start = ?, window_end = ?, bylaw_earliest = ?, hazards = ?, area_sqft = ?, notes = ?, default_sand_yards = ? WHERE id = ?`).run(...values, id)
+    db.prepare(`UPDATE sites SET client_id = ?, name = ?, address = ?, phone = ?, push_tag = ?, sand_tag = ?, haul_tag = ?, window_start = ?, window_end = ?, bylaw_earliest = ?, hazards = ?, area_sqft = ?, notes = ?, default_sand_yards = ? WHERE id = ?`).run(...values, id)
     return publicSite(db, db.prepare('SELECT * FROM sites WHERE id = ?').get(id))
   }
   const siteId = randomUUID()
   db.prepare(`INSERT INTO sites
-    (id, client_id, name, address, push_tag, sand_tag, haul_tag, window_start, window_end, bylaw_earliest, hazards, area_sqft, notes, default_sand_yards, active)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`).run(siteId, ...values)
+    (id, client_id, name, address, phone, push_tag, sand_tag, haul_tag, window_start, window_end, bylaw_earliest, hazards, area_sqft, notes, default_sand_yards, active)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`).run(siteId, ...values)
   return publicSite(db, db.prepare('SELECT * FROM sites WHERE id = ?').get(siteId))
 }
 

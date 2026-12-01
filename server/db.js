@@ -87,6 +87,7 @@ const SCHEMA = [
   client_id VARCHAR(64) NOT NULL,
   name VARCHAR(191) NOT NULL,
   address VARCHAR(255),
+  phone VARCHAR(64),
   push_tag VARCHAR(32) NOT NULL,
   sand_tag VARCHAR(32) NOT NULL,
   haul_tag VARCHAR(32) NOT NULL,
@@ -213,9 +214,26 @@ function migrate(db) {
     db.exec('ALTER TABLE days DROP INDEX days_work_date')
     db.exec('ALTER TABLE days ADD UNIQUE KEY days_work_shift (work_date, shift)')
   }
+  const siteColumns = db.prepare(
+    `SELECT COLUMN_NAME AS name FROM information_schema.COLUMNS
+     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'sites'`,
+  ).all().map((row) => row.name)
+  if (siteColumns.length && !siteColumns.includes('phone')) {
+    db.exec('ALTER TABLE sites ADD COLUMN phone VARCHAR(64)')
+  }
   const installed = db.prepare('SELECT COUNT(*) AS total FROM users').get()
   if (Number(installed.total) > 0 && !db.prepare('SELECT `value` FROM settings WHERE `key` = ?').get('job_edge_notify')) {
     db.prepare('INSERT INTO settings (`key`, `value`) VALUES (?, ?)').run('job_edge_notify', 'silent')
+  }
+  const shared = db.prepare(`SELECT sites.id, sites.name AS site_name, clients.name AS client_name
+    FROM sites JOIN clients ON clients.id = sites.client_id
+    WHERE sites.client_id IN (
+      SELECT client_id FROM sites GROUP BY client_id HAVING COUNT(*) > 1
+    )`).all()
+  for (const row of shared) {
+    if (!String(row.site_name).includes(row.client_name)) {
+      db.prepare('UPDATE sites SET name = ? WHERE id = ?').run(`${row.site_name}, ${row.client_name}`, row.id)
+    }
   }
 }
 
@@ -296,11 +314,11 @@ function seed(db) {
     ['site-northgate', 'client-northgate', 'Northgate Plaza', '10420 99 Ave', 'automatic', 'automatic', 'automatic', '05:00', '07:00', null, '', 180000, 'Large front lot and the cart corral.', 2],
     ['site-pinnacle', 'client-pinnacle', 'Pinnacle Industrial', '8201 116 St', 'automatic', 'automatic', 'automatic', '07:00', '09:30', null, '', 240000, 'Yard gates face 116 St.', 1.5],
     ['site-riverstone', 'client-riverstone', 'Riverstone Apartments', '9805 100 St', 'automatic', 'automatic', 'off', '06:30', '08:30', '06:30', 'Power lines in the back alley', 90000, 'Watch the back alley.', null],
-    ['site-creekview', 'client-clinic', 'Creekview Medical', '11203 100 St', 'off', 'on_call', 'off', '08:00', '08:30', null, '', 42000, 'Ambulance bay stays open.', 0.5],
+    ['site-creekview', 'client-clinic', 'Creekview Medical, Clinic Group', '11203 100 St', 'off', 'on_call', 'off', '08:00', '08:30', null, '', 42000, 'Ambulance bay stays open.', 0.5],
     ['site-horizon', 'client-horizon', 'Horizon School', '7302 97 Ave', 'automatic', 'automatic', 'automatic', '07:00', '09:00', null, '', 160000, 'Bus loop before the front doors.', 1],
     ['site-westwind', 'client-westwind', 'Westwind Retail', '12202 100 St', 'off', 'on_call', 'off', '08:00', '08:30', null, '', 130000, "Don't forget the drive-through.", 3],
     ['site-lakeland', 'client-lakeland', 'Lakeland Warehouse', '15501 97 St', 'automatic', 'off', 'automatic', '05:00', '08:00', null, '', 200000, "Don't forget the shipping dock.", null],
-    ['site-cedar', 'client-clinic', 'Cedar Court Clinic', '10112 105 Ave', 'automatic', 'automatic', 'off', '08:00', '10:00', null, 'Power lines along the lane', 38000, 'Keep the patient drop-off clear.', 0.75],
+    ['site-cedar', 'client-clinic', 'Cedar Court Clinic, Clinic Group', '10112 105 Ave', 'automatic', 'automatic', 'off', '08:00', '10:00', null, 'Power lines along the lane', 38000, 'Keep the patient drop-off clear.', 0.75],
   ]
   for (const site of sites) {
     insertSite.run(

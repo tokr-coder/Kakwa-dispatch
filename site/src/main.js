@@ -124,20 +124,16 @@ async function render(path) {
   if (path === '/outbox') return outbox()
   if (path === '/tickets') return tickets()
   if (path === '/export') return exportScreen()
-  if (path === '/setup') return setupHome()
+  if (path === '/setup' || path === '/setup/sites' || path.startsWith('/setup/client')) return siteList()
   if (path === '/setup/units') return unitsScreen()
   if (path === '/setup/machines') return machineList()
   if (path === '/setup/machines/new') return machineForm(null)
   if (path === '/setup/operators') return operatorList()
   if (path === '/setup/operators/new') return operatorForm(null)
-  if (path === '/setup/clients') return clientList()
-  if (path === '/setup/clients/new') return clientForm(null)
   const machine = path.match(/^\/setup\/machine\/([^/]+)$/)
   if (machine) return machineForm(machine[1])
   const operator = path.match(/^\/setup\/operator\/([^/]+)$/)
   if (operator) return operatorForm(operator[1])
-  const client = path.match(/^\/setup\/client\/([^/]+)$/)
-  if (client) return clientPage(client[1])
   const site = path.match(/^\/setup\/site\/([^/]+)$/)
   if (site) return siteForm(site[1])
   if (path === '/setup/sites/new') return siteForm(null)
@@ -253,13 +249,107 @@ async function stopDetail(id) {
   const plan = await loadPlan()
   const stop = plan.stops.find((item) => item.id === id)
   if (!stop) return screen({ title: 'Missing stop', back: '#/home', body: '' })
+  if (plan.day?.triggerResult) return operatingStop(stop)
+  return planningStop(stop, plan)
+}
+
+async function planningStop(stop, plan) {
   const catalog = await ensureCatalog()
+  const site = catalog.sites.find((item) => item.id === stop.siteId)
+  if (state.editorKey !== `plan:${stop.id}`) {
+    state.editorKey = `plan:${stop.id}`
+    state.form = {
+      clientId: site?.clientId || '',
+      name: site?.name || stop.siteName,
+      address: site?.address || '',
+      phone: site?.phone || '',
+      usualStart: site?.windowStart || '05:00',
+      usualEnd: site?.windowEnd || '07:00',
+      durationMinutes: durationBetween(site?.windowStart || '05:00', site?.windowEnd || '07:00'),
+      bylawEarliest: site?.bylawEarliest || '',
+      area: site?.area ?? '',
+      defaultSand: site?.defaultSand ?? '',
+      hazards: site?.hazards || '',
+      notes: site?.notes || '',
+      pushTag: site?.pushTag || 'automatic',
+      sandTag: site?.sandTag || 'automatic',
+      haulTag: site?.haulTag || 'off',
+      planStart: stop.windowStart,
+      planEnd: stop.windowEnd,
+      planRelease: stop.releaseAt || '',
+      fromSiteId: stop.fromSiteId || '',
+      travelMinutes: stop.travelMinutes ?? 20,
+      loadMinutes: stop.loadMinutes ?? 15,
+      unloadMinutes: stop.unloadMinutes ?? 20,
+      operatorIds: stop.crew.map((seat) => seat.operatorId),
+      note: stop.driverNote || '',
+    }
+    for (const seat of stop.crew) state.form[`machine:${seat.operatorId}`] = seat.machineId || ''
+  }
+  const form = state.form
+  const choices = await api(shiftQuery(`/api/choices?date=${state.date}&workflow=${stop.workflow}&start=${form.planStart}&end=${form.planEnd}&release=${form.planRelease || ''}&ignore=${stop.id}`))
+  const people = choices.status === 200 ? choices.payload.operators : []
+  const machines = choices.status === 200 ? choices.payload.machines.filter((machine) => machine.state !== 'unneeded') : []
+  const siblings = plan.stops.filter((item) => item.workflow === stop.workflow)
+  const index = siblings.findIndex((item) => item.id === stop.id)
+  const ids = form.operatorIds || []
   return screen({
-    kicker: serviceName(stop.workflow),
+    kicker: 'Planning',
     title: stop.siteName,
-    lede: stop.windowLabel,
+    lede: 'The day has not started. You are editing the plan.',
     back: `#/plan/${stop.workflow}`,
-    body: `${stop.notes ? `<p>${esc(stop.notes)}</p>` : ''}${stop.hazards ? `<p class="banner">${esc(stop.hazards)}</p>` : ''}
+    body: `<p class="mode mode-plan">Planning</p>
+      ${choices.status !== 200 ? `<p class="banner">${esc(choices.payload.error)}</p>` : ''}
+      ${pairingText(ids) ? `<p class="banner">${esc(pairingText(ids))}</p>` : ''}
+      <form class="stack" data-form="save-plan-stop">
+        <input type="hidden" name="stopId" value="${stop.id}">
+        <input type="hidden" name="siteId" value="${stop.siteId}">
+        <input type="hidden" name="workflow" value="${stop.workflow}">
+        <p class="kicker">Times</p>
+        ${stop.workflow === 'hauling' ? `<label class="field"><span>Leaves from</span><select name="fromSiteId">${catalog.sites.map((item) => `<option value="${item.id}" ${form.fromSiteId === item.id ? 'selected' : ''}>${esc(item.name)}</option>`).join('')}</select></label>
+          <label class="field"><span>Depart</span><input name="planStart" type="time" required value="${esc(form.planStart)}"></label>
+          <label class="field"><span>Load buffer, minutes</span><input name="loadMinutes" type="number" min="0" required value="${esc(form.loadMinutes)}"></label>
+          <label class="field"><span>Travel, minutes</span><input name="travelMinutes" type="number" min="0" required value="${esc(form.travelMinutes)}"></label>
+          <label class="field"><span>Unload buffer, minutes</span><input name="unloadMinutes" type="number" min="0" required value="${esc(form.unloadMinutes)}"></label>` : `<label class="field"><span>Start</span><input name="planStart" type="time" required value="${esc(form.planStart)}"></label>
+          <label class="field"><span>End</span><input name="planEnd" type="time" required value="${esc(form.planEnd)}"></label>
+          ${stop.workflow === 'pushing' ? `<label class="field"><span>Leave for the next site at</span><input name="planRelease" type="time" value="${esc(form.planRelease)}"></label>` : ''}`}
+        <p class="kicker">Crew</p>
+        <div class="stack">${people.map((person) => `<button type="button" class="tap ${ids.includes(person.id) ? 'is-on' : ''}" data-act="toggle-plan-operator" data-id="${person.id}" ${person.state === 'taken' ? 'disabled' : ''}>
+          <span class="tap-title">${esc(person.label)}</span>
+          <span class="muted">${esc(person.experience)}</span>
+          ${person.state === 'taken' ? `<span class="muted">On ${esc(person.where)} in this window</span>` : ''}
+        </button>`).join('')}</div>
+        ${catalog.settings.machineAssignment ? ids.map((operatorId) => {
+          const person = catalog.operators.find((item) => item.id === operatorId)
+          return `<label class="field"><span>${esc(person?.label || 'Machine')}</span><select name="machine:${operatorId}">
+            <option value="">No machine</option>
+            ${machines.map((machine) => `<option value="${machine.id}" ${form[`machine:${operatorId}`] === machine.id ? 'selected' : ''}>${esc(machine.code)}</option>`).join('')}
+          </select></label>`
+        }).join('') : ''}
+        <p class="kicker">Order</p>
+        <div class="arrows">
+          <button type="button" data-act="move-stop" data-id="${stop.id}" data-direction="-1" ${index <= 0 ? 'disabled' : ''}>Up</button>
+          <button type="button" data-act="move-stop" data-id="${stop.id}" data-direction="1" ${index === siblings.length - 1 ? 'disabled' : ''}>Down</button>
+        </div>
+        <label class="field"><span>Crew note</span><textarea name="note">${esc(form.note)}</textarea></label>
+        <p class="kicker">Site</p>
+        ${siteDetailFields(form, catalog.settings.units, { start: 'usualStart', end: 'usualEnd' })}
+        <button class="back" type="button" data-act="remove-stop" data-id="${stop.id}" data-workflow="${stop.workflow}">Remove from the plan</button>
+        <button class="primary" type="submit">Save plan stop</button>
+      </form>`,
+  })
+}
+
+async function operatingStop(stop) {
+  const catalog = await ensureCatalog()
+  const site = catalog.sites.find((item) => item.id === stop.siteId)
+  return screen({
+    kicker: 'Operating',
+    title: stop.siteName,
+    lede: 'The trigger is pulled. You are managing the day.',
+    back: `#/plan/${stop.workflow}`,
+    body: `<p class="mode mode-live">Operating</p>
+      ${site?.phone ? `<p>${esc(site.phone)}</p>` : ''}${stop.notes ? `<p>${esc(stop.notes)}</p>` : ''}${stop.hazards ? `<p class="banner">${esc(stop.hazards)}</p>` : ''}
       <ul class="crew">${stop.crew.map((seat) => `<li><strong>${esc(seat.operatorLabel)}</strong><span>${esc(seat.machineCode || 'No machine')}</span></li>`).join('')}</ul>
       <form class="stack" data-form="note">
         <input type="hidden" name="id" value="${stop.id}">
@@ -275,8 +365,7 @@ async function stopDetail(id) {
         <label class="field"><span>New start</span><input name="windowStart" type="time" required value="${esc(stop.windowEnd)}"></label>
         <label class="field"><span>Reason</span><input name="reason" required value="Job ran long"></label>
         <button class="primary" type="submit">Send them on</button>
-      </form>
-      ${stop.status === 'planned' ? `<button class="back" type="button" data-act="remove-stop" data-id="${stop.id}" data-workflow="${stop.workflow}">Remove from the plan</button>` : ''}`,
+      </form>`,
   })
 }
 
@@ -472,22 +561,18 @@ function exportScreen() {
     title: 'Export',
     back: '#/home',
     body: `<button class="primary" type="button" data-act="download" data-path="${shiftQuery(`/api/export/dispatcher?date=${state.date}`)}" data-file="dispatcher-export.csv">Dispatcher export</button>
-      <p class="muted">Client exports stay on each client. They leave out meters, operators, and machines.</p>`,
+      <p class="muted">A client export is on each site. It groups every site that shares that client and leaves out meters, operators, and machines.</p>`,
   })
 }
 
-async function setupHome() {
+async function siteList() {
   const catalog = await ensureCatalog()
   return screen({
-    kicker: 'Setup',
-    title: 'Fleet, crew, clients',
+    kicker: 'Sites',
+    title: 'Sites',
     back: '#/home',
-    body: `<div class="stack">
-      <a class="tap" href="#/setup/clients"><span class="tap-title">Clients and Sites</span></a>
-      <a class="tap" href="#/setup/operators"><span class="tap-title">Operators</span></a>
-      <a class="tap" href="#/setup/machines"><span class="tap-title">Machines</span><span class="muted">${catalog.machines.length} in the fleet</span></a>
-      <a class="tap" href="#/setup/units"><span class="tap-title">Settings</span></a>
-    </div>`,
+    body: `<div class="stack">${catalog.sites.map((site) => `<a class="tap" href="#/setup/site/${site.id}"><span class="tap-title">${esc(site.name)}</span>${tags(site.tags)}</a>`).join('')}</div>
+      <a class="primary" href="#/setup/sites/new">Add a site</a>`,
   })
 }
 
@@ -506,7 +591,7 @@ async function unitsScreen() {
   return screen({
     kicker: 'Setup',
     title: 'Settings',
-    back: '#/setup',
+    back: '#/home',
     body: `<button type="button" class="toggle ${assigning ? 'is-on' : ''}" data-act="toggle-assignment">${assigning ? 'Assign Machines ON' : 'Assign Machines OFF'}</button>
       <p class="muted">Enforce assigning machines to operators</p>
       <form class="stack" data-form="save-units">
@@ -533,7 +618,7 @@ async function machineList() {
   return screen({
     kicker: 'Fleet',
     title: 'Machines',
-    back: '#/setup',
+    back: '#/home',
     body: `<div class="stack">${catalog.machines.map((machine) => `<a class="tap" href="#/setup/machine/${machine.id}"><span class="tap-title">${esc(machine.code)}</span><span class="muted">${esc(machine.implement)}</span></a>`).join('')}</div>
       <a class="primary" href="#/setup/machines/new">Add a machine</a>`,
   })
@@ -596,7 +681,7 @@ async function operatorList() {
   return screen({
     kicker: 'Crew',
     title: 'Operators',
-    back: '#/setup',
+    back: '#/home',
     body: `<div class="stack">${catalog.operators.map((person) => `<a class="tap" href="#/setup/operator/${person.id}"><span class="tap-title">${esc(person.label)}</span><span class="muted">${esc(person.experience)}</span></a>`).join('')}</div>
       <a class="primary" href="#/setup/operators/new">Add an operator</a>`,
   })
@@ -639,89 +724,90 @@ async function operatorForm(id) {
   })
 }
 
-async function clientList() {
-  const catalog = await ensureCatalog()
-  return screen({
-    kicker: 'Clients',
-    title: 'Clients',
-    back: '#/setup',
-    body: `<div class="stack">${catalog.clients.map((client) => `<a class="tap" href="#/setup/client/${client.id}"><span class="tap-title">${esc(client.name)}</span><span class="muted">${client.billing === 'hourly' ? 'Hourly' : 'Flat rate per occurrence'}</span></a>`).join('')}</div>
-      <a class="primary" href="#/setup/clients/new">Add a client</a>`,
-  })
+function durationBetween(start, end) {
+  const from = minutesOf(start)
+  const to = minutesOf(end)
+  if (!Number.isFinite(from) || !Number.isFinite(to)) return ''
+  let span = to - from
+  if (span <= 0) span += 24 * 60
+  return span
 }
 
-async function clientPage(id) {
-  const catalog = await ensureCatalog()
-  const client = catalog.clients.find((item) => item.id === id)
-  if (!client) return clientForm(null)
-  const sites = catalog.sites.filter((site) => site.clientId === id)
-  return screen({
-    kicker: client.billing === 'hourly' ? 'Hourly' : 'Flat rate',
-    title: client.name,
-    lede: client.contactRole,
-    back: '#/setup/clients',
-    body: `<p>${esc(client.phone)} · ${esc(client.email)}</p>
-      <div class="stack">${sites.map((site) => `<a class="tap" href="#/setup/site/${site.id}"><span class="tap-title">${esc(site.name)}</span>${tags(site.tags)}</a>`).join('')}</div>
-      <a class="tap" href="#/setup/sites/new?client=${client.id}"><span class="tap-title">Add a site</span></a>
-      <button class="primary" type="button" data-act="download" data-path="/api/clients/${client.id}/export" data-file="client-export.csv">Client export</button>`,
-  })
-}
-
-async function clientForm() {
-  await ensureCatalog()
-  if (state.editorKey !== 'client:new') {
-    state.editorKey = 'client:new'
-    state.form = { billing: 'flat' }
+function syncWindow(input) {
+  const form = input.form
+  if (!form) return
+  const start = form.querySelector('[data-window="start"]')
+  const duration = form.querySelector('[data-window="duration"]')
+  const end = form.querySelector('[data-window="end"]')
+  if (!start || !duration || !end) return
+  const startMin = minutesOf(start.value)
+  if (!Number.isFinite(startMin)) return
+  if (input.dataset.window === 'end') {
+    const endMin = minutesOf(end.value)
+    if (!Number.isFinite(endMin)) return
+    let span = endMin - startMin
+    if (span <= 0) span += 24 * 60
+    duration.value = String(span)
+  } else if (duration.value !== '') {
+    const span = Number(duration.value)
+    if (!Number.isFinite(span) || span < 0) return
+    end.value = formatMinutes(startMin + span)
   }
-  return screen({
-    kicker: 'Client',
-    title: 'New client',
-    back: '#/setup/clients',
-    body: `${choice('billing', [['flat', 'Flat rate per occurrence'], ['hourly', 'Hourly']])}
-      <form class="stack" data-form="save-client">
-        <label class="field"><span>Name</span><input name="name" required></label>
-        <label class="field"><span>Contact role</span><input name="contactRole" value="Accounts desk"></label>
-        <label class="field"><span>Phone</span><input name="phone"></label>
-        <label class="field"><span>Email</span><input name="email"></label>
-        <button class="primary" type="submit">Save client</button>
-      </form>`,
-  })
+  captureForm()
+}
+
+function serviceSelect(name, label, value) {
+  const options = [['automatic', 'Automatic'], ['on_call', 'On call'], ['off', 'Not offered']]
+  return `<label class="field"><span>${esc(label)}</span><select name="${name}" ${name === 'sandTag' ? 'data-key="sandTag"' : ''}>${options.map(([option, text]) => `<option value="${option}" ${value === option ? 'selected' : ''}>${text}</option>`).join('')}</select></label>`
+}
+
+function siteDetailFields(form, units, names) {
+  const areaUnit = units === 'metric' ? 'm²' : 'sq ft'
+  const sandUnit = units === 'metric' ? 'm³' : 'sq.yard'
+  const showSand = form.sandTag === 'automatic' || form.sandTag === 'on_call'
+  const duration = form.durationMinutes === 0 || form.durationMinutes ? form.durationMinutes : durationBetween(form[names.start], form[names.end])
+  return `<label class="field"><span>Name</span><input name="name" required value="${esc(form.name || '')}"></label>
+    <label class="field"><span>Address</span><input name="address" value="${esc(form.address || '')}"></label>
+    <label class="field"><span>Phone</span><input name="phone" type="tel" inputmode="tel" autocomplete="tel" value="${esc(form.phone || '')}"></label>
+    <label class="field"><span>Usual start</span><input name="${names.start}" type="time" data-window="start" value="${esc(form[names.start] || '05:00')}"></label>
+    <label class="field"><span>Duration (minutes)</span><input name="durationMinutes" type="number" min="1" step="1" data-window="duration" value="${esc(duration)}"></label>
+    <label class="field"><span>End By</span><input name="${names.end}" type="time" data-window="end" value="${esc(form[names.end] || '')}"></label>
+    <label class="field"><span>Noise bylaw earliest</span><input name="bylawEarliest" type="time" value="${esc(form.bylawEarliest || '')}"></label>
+    <label class="field"><span>Area (${esc(areaUnit)})</span><input name="area" type="number" step="0.01" value="${esc(form.area ?? '')}"></label>
+    ${showSand
+      ? `<label class="field"><span>Default sand (${esc(sandUnit)})</span><input name="defaultSand" type="number" step="0.01" value="${esc(form.defaultSand ?? '')}"></label>`
+      : `<input type="hidden" name="defaultSand" value="${esc(form.defaultSand ?? '')}">`}
+    <label class="field"><span>Hazards</span><input name="hazards" value="${esc(form.hazards || '')}"></label>
+    <label class="field"><span>Notes</span><textarea name="notes">${esc(form.notes || '')}</textarea></label>
+    ${serviceSelect('pushTag', 'Pushing', form.pushTag || 'automatic')}
+    ${serviceSelect('sandTag', 'Sanding', form.sandTag || 'automatic')}
+    ${serviceSelect('haulTag', 'Hauling', form.haulTag || 'off')}`
 }
 
 async function siteForm(id) {
   const catalog = await ensureCatalog()
-  const { params } = pathOf()
   const existing = catalog.sites.find((site) => site.id === id)
   if (state.editorKey !== `site:${id || 'new'}`) {
     state.editorKey = `site:${id || 'new'}`
-    state.form = existing ? { ...existing } : {
-      clientId: params.get('client') || catalog.clients[0]?.id || '',
+    state.form = existing ? {
+      ...existing,
+      durationMinutes: durationBetween(existing.windowStart, existing.windowEnd),
+    } : {
       pushTag: 'automatic', sandTag: 'automatic', haulTag: 'off',
+      windowStart: '05:00', windowEnd: '07:00', durationMinutes: 120,
     }
   }
-  const areaUnit = catalog.settings.units === 'metric' ? 'm²' : 'sq ft'
-  const sandUnit = catalog.settings.units === 'metric' ? 'm³' : 'yd'
   const form = state.form
   return screen({
     kicker: 'Site',
     title: existing?.name || 'New site',
-    back: `#/setup/client/${form.clientId}`,
-    body: `<div class="stack">${catalog.clients.map((client) => `<button type="button" class="tap ${form.clientId === client.id ? 'is-on' : ''}" data-act="set-form" data-key="clientId" data-value="${client.id}"><span class="tap-title">${esc(client.name)}</span></button>`).join('')}</div>
-      <form class="stack" data-form="save-site">
-        <label class="field"><span>Name</span><input name="name" required value="${esc(form.name || '')}"></label>
-        <label class="field"><span>Address</span><input name="address" value="${esc(form.address || '')}"></label>
-        <label class="field"><span>Usual start</span><input name="windowStart" type="time" value="${esc(form.windowStart || '05:00')}"></label>
-        <label class="field"><span>Usual end</span><input name="windowEnd" type="time" value="${esc(form.windowEnd || '07:00')}"></label>
-        <label class="field"><span>Noise bylaw earliest</span><input name="bylawEarliest" type="time" value="${esc(form.bylawEarliest || '')}"></label>
-        <label class="field"><span>Area (${esc(areaUnit)})</span><input name="area" type="number" step="0.01" value="${esc(form.area ?? '')}"></label>
-        <label class="field"><span>Default sand (${esc(sandUnit)})</span><input name="defaultSand" type="number" step="0.01" value="${esc(form.defaultSand ?? '')}"></label>
-        <label class="field"><span>Hazards</span><input name="hazards" value="${esc(form.hazards || '')}"></label>
-        <label class="field"><span>Notes</span><textarea name="notes">${esc(form.notes || '')}</textarea></label>
-        <button class="primary" type="submit" data-id="${esc(id || '')}">Save site</button>
-      </form>
-      <p class="kicker">Pushing</p>${choice('pushTag', [['automatic', 'Automatic'], ['on_call', 'On call'], ['off', 'Not offered']])}
-      <p class="kicker">Sanding</p>${choice('sandTag', [['automatic', 'Automatic'], ['on_call', 'On call'], ['off', 'Not offered']])}
-      <p class="kicker">Hauling</p>${choice('haulTag', [['automatic', 'Automatic'], ['on_call', 'On call'], ['off', 'Not offered']])}`,
+    back: '#/setup/sites',
+    body: `<form class="stack" data-form="save-site">
+        ${siteDetailFields(form, catalog.settings.units, { start: 'windowStart', end: 'windowEnd' })}
+        ${id && form.clientId ? `<button class="back" type="button" data-act="download" data-path="/api/clients/${form.clientId}/export" data-file="client-export.csv">Client export</button>` : ''}
+        ${id ? `<button class="back" type="button" data-act="archive" data-kind="sites" data-id="${esc(id)}">Delete site</button>` : ''}
+        <button class="primary" type="submit" data-id="${esc(id || '')}">Save Site</button>
+      </form>`,
   })
 }
 
@@ -977,6 +1063,7 @@ const actions = {
     go('#/home', 'Copied the previous plan.')
   },
   async 'move-stop'(button) {
+    captureForm()
     const result = await api(`/api/stops/${button.dataset.id}/move`, { method: 'POST', body: { direction: Number(button.dataset.direction) } })
     if (result.status !== 200) return fail(result.payload.error)
     state.plan = null
@@ -1102,7 +1189,7 @@ const actions = {
     state.catalog = null
     state.plan = null
     state.editorKey = ''
-    go('#/setup', 'Settings saved.')
+    go('#/setup/units', 'Settings saved.')
   },
   async 'save-machine'(data) {
     const id = document.querySelector('[data-form="save-machine"] button[type="submit"]').dataset.id
@@ -1141,29 +1228,75 @@ const actions = {
     state.editorKey = ''
     go(`#/setup/operator/${result.payload.id}`, result.payload.initialPassword ? 'Not emailed. The password is on this screen.' : 'Operator saved.')
   },
-  async 'save-client'(data) {
-    const result = await api('/api/clients', { method: 'POST', body: { ...data, billing: state.form.billing } })
-    if (result.status !== 200) return fail(result.payload.error)
+  async 'save-plan-stop'(data) {
+    const siteResult = await api(`/api/sites/${data.siteId}`, {
+      method: 'PATCH',
+      body: {
+        name: data.name,
+        address: data.address,
+        phone: data.phone,
+        windowStart: data.usualStart,
+        windowEnd: data.usualEnd,
+        bylawEarliest: data.bylawEarliest,
+        area: data.area,
+        defaultSand: data.defaultSand,
+        hazards: data.hazards,
+        notes: data.notes,
+        clientId: state.form.clientId,
+        pushTag: state.form.pushTag,
+        sandTag: state.form.sandTag,
+        haulTag: state.form.haulTag,
+      },
+    })
+    if (siteResult.status !== 200) return fail(siteResult.payload.error)
+    const machines = {}
+    for (const operatorId of state.form.operatorIds || []) machines[operatorId] = data[`machine:${operatorId}`] || null
+    const stopResult = await api(`/api/stops/${data.stopId}`, {
+      method: 'PATCH',
+      body: {
+        windowStart: data.planStart,
+        windowEnd: data.planEnd,
+        releaseAt: data.planRelease || '',
+        fromSiteId: data.fromSiteId,
+        travelMinutes: Number(data.travelMinutes),
+        loadMinutes: Number(data.loadMinutes),
+        unloadMinutes: Number(data.unloadMinutes),
+        operatorIds: state.form.operatorIds,
+        machines,
+      },
+    })
+    if (stopResult.status !== 200) return fail(stopResult.payload.error)
+    await api(`/api/stops/${data.stopId}/note`, { method: 'POST', body: { note: data.note || '' } })
     state.catalog = null
+    state.plan = null
     state.editorKey = ''
-    go(`#/setup/client/${result.payload.id}`, 'Client saved.')
+    go(`#/plan/${data.workflow}`, stopResult.payload.warning || 'Plan stop saved.')
+  },
+  'toggle-plan-operator'(button) {
+    captureForm()
+    const ids = new Set(state.form.operatorIds || [])
+    if (ids.has(button.dataset.id)) ids.delete(button.dataset.id)
+    else ids.add(button.dataset.id)
+    state.form.operatorIds = [...ids]
+    draw()
   },
   async 'save-site'(data) {
-    const id = document.querySelector('[data-form="save-site"] button').dataset.id
+    const id = document.querySelector('[data-form="save-site"] button[type="submit"]').dataset.id
     const result = await api(id ? `/api/sites/${id}` : '/api/sites', {
       method: id ? 'PATCH' : 'POST',
-      body: { ...data, clientId: state.form.clientId, pushTag: state.form.pushTag, sandTag: state.form.sandTag, haulTag: state.form.haulTag },
+      body: { ...data, pushTag: state.form.pushTag, sandTag: state.form.sandTag, haulTag: state.form.haulTag },
     })
     if (result.status !== 200) return fail(result.payload.error)
     state.catalog = null
     state.editorKey = ''
-    go(`#/setup/client/${result.payload.clientId}`, 'Site saved.')
+    go('#/setup/sites', 'Site saved.')
   },
   async archive(button) {
     const result = await api(`/api/${button.dataset.kind}/${button.dataset.id}`, { method: 'DELETE' })
     if (result.status !== 200) return fail(result.payload.error)
     state.catalog = null
-    go('#/setup', 'Removed.')
+    const home = { machines: '#/setup/machines', operators: '#/setup/operators', sites: '#/setup/sites' }
+    go(home[button.dataset.kind] || '#/home', 'Removed.')
   },
   async password(data) {
     const result = await api('/api/me/password', { method: 'POST', body: data })
@@ -1269,9 +1402,16 @@ document.addEventListener('click', (event) => {
   actions[button.dataset.act]?.(button)
 })
 
+document.addEventListener('input', (event) => {
+  const input = event.target
+  if (!(input instanceof HTMLElement) || !input.dataset.window) return
+  syncWindow(input)
+})
+
 document.addEventListener('change', (event) => {
   const input = event.target
   if (!(input instanceof HTMLElement)) return
+  if (input.dataset.window) syncWindow(input)
   if (input.dataset.act === 'pick-date') {
     state.date = input.value
     state.plan = null
@@ -1293,7 +1433,7 @@ function renderMenu() {
     return
   }
   const items = state.me.role === 'dispatcher'
-    ? [['#/outbox', 'Messages'], ['#/tickets', 'Tickets'], ['#/export', 'Export'], ['#/setup', 'Setup'], ['#/operator', 'Work a Site'], ['#/account', 'Account']]
+    ? [['#/setup/sites', 'Sites'], ['#/setup/operators', 'Operators'], ['#/setup/machines', 'Machines'], ['#/setup/units', 'Settings'], ['#/outbox', 'Messages'], ['#/tickets', 'Tickets'], ['#/export', 'Export'], ['#/operator', 'Operator Mode'], ['#/account', 'Account']]
     : [['#/outbox', 'Messages'], ['#/account', 'Account']]
   const open = nav.classList.contains('is-open')
   nav.innerHTML = items.map(([href, label]) => `<a href="${href}">${esc(label)}</a>`).join('')

@@ -106,6 +106,15 @@ body.signed-in .menu-btn { display: inline-flex; }
   font-weight: 700;
 }
 .banner { background: var(--warn-soft); color: var(--warn); }
+.mode {
+  border-radius: 12px;
+  padding: 12px 14px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+.mode-plan { background: var(--brass-soft); color: var(--brass); }
+.mode-live { background: #e7f3ec; color: var(--spruce); }
 .ok { background: #e7f3ec; color: var(--spruce); }
 
 .screen { display: flex; flex-direction: column; gap: 14px; }

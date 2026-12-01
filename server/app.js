@@ -53,6 +53,7 @@ import {
   setWeather,
   startMeter,
   switchSite,
+  updateStop,
 } from './plan.js'
 import { zonedDate } from './time.js'
 
@@ -137,6 +138,7 @@ async function route(db, method, url, body, user, token) {
       windowStart: url.searchParams.get('start'),
       windowEnd: url.searchParams.get('end'),
       releaseAt: url.searchParams.get('release'),
+      ignoreStopId: url.searchParams.get('ignore'),
     }) }
   }
   if (method === 'GET' && path === '/api/messages') {
@@ -174,6 +176,7 @@ async function route(db, method, url, body, user, token) {
   const stopSwitch = path.match(/^\/api\/stops\/([^/]+)\/switch$/)
   if (method === 'POST' && stopSwitch) return { body: switchSite(db, { stopId: stopSwitch[1], ...body }) }
   const stopId = path.match(/^\/api\/stops\/([^/]+)$/)
+  if (method === 'PATCH' && stopId) return { body: updateStop(db, stopId[1], body) }
   if (method === 'DELETE' && stopId) {
     removeStop(db, stopId[1])
     return { body: { ok: true } }
