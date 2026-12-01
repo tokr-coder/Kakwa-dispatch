@@ -79,8 +79,8 @@ test('planning enforces bylaw, release, pairing warning, and one occurrence', as
     date, workflow: 'pushing', siteId: 'site-pinnacle', windowStart: '06:30', windowEnd: '08:30', operatorIds: ['op-1'],
   } })
   assert.equal(handoff.status, 200, handoff.payload.error)
-  assert.equal(handoff.payload.stop.windowStart, '07:00')
-  assert.equal(handoff.payload.stop.windowEnd, '09:30')
+  assert.equal(handoff.payload.stop.windowStart, '06:30')
+  assert.equal(handoff.payload.stop.windowEnd, '09:00')
   const overlap = await api('/api/stops', { method: 'POST', body: {
     date, workflow: 'sanding', siteId: 'site-riverstone', windowStart: '05:15', windowEnd: '06:00', operatorIds: ['op-1'],
   } })
@@ -91,7 +91,7 @@ test('planning enforces bylaw, release, pairing warning, and one occurrence', as
   } })
   assert.equal(pair.status, 200, pair.payload.error)
   assert.match(pair.payload.warning, /no experienced lead/)
-  assert.equal(pair.payload.stop.windowStart, '09:30')
+  assert.equal(pair.payload.stop.windowStart, '09:00')
   await api('/api/settings', { method: 'PATCH', body: { machineAssignment: true } })
   const loaders = await api('/api/stops', { method: 'POST', body: {
     date: addDays(today, 3), workflow: 'pushing', siteId: 'site-cedar', windowStart: '08:00', windowEnd: '10:00',
@@ -255,7 +255,7 @@ test('copy and clear stay on one plan, and a duration change retimes the followi
   assert.equal(cleared.payload.stops.filter((stop) => stop.workflow === 'sanding').length, 1)
   const catalog = await api('/api/catalog')
   const site = catalog.payload.sites.find((item) => item.id === 'site-northgate')
-  const shorten = await api('/api/sites/site-northgate', { method: 'PATCH', body: { ...site, windowEnd: '06:00' } })
+  const shorten = await api('/api/sites/site-northgate', { method: 'PATCH', body: { ...site, pushMinutes: 60 } })
   assert.equal(shorten.status, 200, shorten.payload.error)
   const moved = await api('/api/stops/' + first.payload.stop.id, { method: 'PATCH', body: { operatorIds: ['op-2'] } })
   assert.equal(moved.status, 200, moved.payload.error)
@@ -263,7 +263,7 @@ test('copy and clear stay on one plan, and a duration change retimes the followi
   const chain = retimed.payload.stops.filter((stop) => stop.workflow === 'pushing')
   assert.equal(chain[0].windowEnd, '06:00')
   assert.equal(chain[1].windowStart, '06:00')
-  const restoredSite = await api('/api/sites/site-northgate', { method: 'PATCH', body: { ...site, windowEnd: site.windowEnd } })
+  const restoredSite = await api('/api/sites/site-northgate', { method: 'PATCH', body: { ...site, pushMinutes: site.pushMinutes } })
   assert.equal(restoredSite.status, 200, restoredSite.payload.error)
   const restored = await api('/api/stops/' + first.payload.stop.id, { method: 'PATCH', body: { operatorIds: ['op-2'] } })
   assert.equal(restored.status, 200, restored.payload.error)
@@ -386,11 +386,83 @@ test('a haul is the site the snow leaves, with no dump site', async () => {
   assert.equal(added.payload.stop.siteId, 'site-northgate')
   assert.equal(added.payload.stop.fromSiteId, '')
   assert.equal(added.payload.stop.windowStart, '05:00')
-  assert.equal(added.payload.stop.windowEnd, '06:05')
+  assert.equal(added.payload.stop.windowEnd, '07:00')
+  assert.equal(added.payload.stop.travelMinutes, 25)
   const saved = await api('/api/stops/' + added.payload.stop.id, { method: 'PATCH', body: {
     travelMinutes: 30, loadMinutes: 20, unloadMinutes: 20, operatorIds: ['op-2'],
   } })
   assert.equal(saved.status, 200, saved.payload.error)
   assert.equal(saved.payload.stop.fromSiteId, '')
-  assert.equal(saved.payload.stop.windowEnd, '06:10')
+  assert.equal(saved.payload.stop.windowEnd, '07:00')
+  const open = await api('/api/sites', { method: 'POST', body: {
+    name: 'Open Yard', address: '2 Open St', pushTag: 'off', sandTag: 'off', haulTag: 'automatic',
+    windowStart: '', windowEnd: '', pushMinutes: '', sandMinutes: '', haulMinutes: '',
+  } })
+  const timed = await api('/api/stops', { method: 'POST', body: {
+    date: addDays(today, 33), workflow: 'hauling', siteId: open.payload.id,
+    travelMinutes: 25, loadMinutes: 20, unloadMinutes: 20, operatorIds: ['op-6'],
+  } })
+  assert.equal(timed.status, 200, timed.payload.error)
+  assert.equal(timed.payload.stop.windowEnd, '06:05')
+})
+
+test('teams run at the same time, and a switch frees an operator early', async () => {
+  const api = client()
+  await api('/api/auth/login', { method: 'POST', body: { email: 'dispatcher@kakwa.example', password: 'spruce-day-shift' } })
+  const catalog = await api('/api/catalog')
+  const north = catalog.payload.sites.find((site) => site.id === 'site-northgate')
+  const horizon = catalog.payload.sites.find((site) => site.id === 'site-horizon')
+  await api('/api/sites/site-northgate', { method: 'PATCH', body: { ...north, pushMinutes: 120, sandMinutes: 25 } })
+  await api('/api/sites/site-horizon', { method: 'PATCH', body: { ...horizon, pushMinutes: 60 } })
+  const date = addDays(today, 32)
+  const first = await api('/api/stops', { method: 'POST', body: {
+    date, workflow: 'pushing', siteId: 'site-northgate', releaseAt: '06:30', operatorIds: ['op-1'],
+  } })
+  assert.equal(first.status, 200, first.payload.error)
+  assert.equal(first.payload.stop.windowStart, '05:00')
+  assert.equal(first.payload.stop.windowEnd, '07:00')
+  const followed = await api('/api/stops', { method: 'POST', body: {
+    date, workflow: 'pushing', siteId: 'site-pinnacle', operatorIds: ['op-2'],
+  } })
+  assert.equal(followed.status, 200, followed.payload.error)
+  assert.equal(followed.payload.stop.windowStart, '06:30')
+  assert.equal(followed.payload.stop.windowEnd, '09:00')
+  const added = await api('/api/plan/team', { method: 'POST', body: { date, workflow: 'pushing' } })
+  assert.equal(added.status, 200, added.payload.error)
+  assert.deepEqual(added.payload.teams.pushing, [1, 2])
+  const side = await api('/api/stops', { method: 'POST', body: {
+    date, workflow: 'pushing', siteId: 'site-horizon', team: 2, operatorIds: ['op-3'],
+  } })
+  assert.equal(side.status, 200, side.payload.error)
+  assert.equal(side.payload.stop.team, 2)
+  assert.equal(side.payload.stop.windowStart, '05:00')
+  assert.equal(side.payload.stop.windowEnd, '06:00')
+  const early = await api('/api/stops', { method: 'POST', body: {
+    date, workflow: 'pushing', siteId: 'site-cedar', team: 2, operatorIds: ['op-1'],
+  } })
+  assert.equal(early.status, 400)
+  assert.match(early.payload.error, /Operator 1/)
+  const switched = await api('/api/stops/' + first.payload.stop.id + '/release', { method: 'POST', body: {
+    operatorId: 'op-1', at: '06:00',
+  } })
+  assert.equal(switched.status, 200, switched.payload.error)
+  const seat = switched.payload.stops.find((stop) => stop.id === first.payload.stop.id).crew[0]
+  assert.equal(seat.releaseAt, '06:00')
+  const freed = await api('/api/stops', { method: 'POST', body: {
+    date, workflow: 'pushing', siteId: 'site-cedar', team: 2, operatorIds: ['op-1'],
+  } })
+  assert.equal(freed.status, 200, freed.payload.error)
+  assert.equal(freed.payload.stop.windowStart, '06:00')
+  const sand = await api('/api/stops', { method: 'POST', body: {
+    date, workflow: 'sanding', siteId: 'site-northgate', operatorIds: ['op-4'],
+  } })
+  assert.equal(sand.status, 200, sand.payload.error)
+  assert.equal(sand.payload.stop.windowEnd, '05:25')
+  const moved = await api('/api/stops/' + freed.payload.stop.id + '/team', { method: 'POST', body: { team: 1 } })
+  assert.equal(moved.status, 200, moved.payload.error)
+  const chain = moved.payload.stops.filter((stop) => stop.workflow === 'pushing' && stop.team === 1).map((stop) => stop.siteId)
+  assert.deepEqual(chain, ['site-northgate', 'site-pinnacle', 'site-cedar'])
+  assert.equal(moved.payload.stops.find((stop) => stop.siteId === 'site-cedar').windowStart, '09:00')
+  await api('/api/sites/site-northgate', { method: 'PATCH', body: north })
+  await api('/api/sites/site-horizon', { method: 'PATCH', body: horizon })
 })

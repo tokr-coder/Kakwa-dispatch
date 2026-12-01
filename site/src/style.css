@@ -119,6 +119,7 @@ body.signed-in .menu-btn { display: inline-flex; }
 
 .screen { display: flex; flex-direction: column; gap: 14px; }
 .shift-tabs { display: flex; gap: 8px; }
+.team-tabs { flex-wrap: wrap; }
 .shift-tab, .toggle, .field select, .trigger {
   min-height: 48px;
   border-radius: 12px;
@@ -130,6 +131,7 @@ body.signed-in .menu-btn { display: inline-flex; }
 }
 .toggle, .field select { width: 100%; }
 .shift-tab { flex: 1; min-width: 0; color: var(--spruce); }
+.shift-tab.team-add { flex: 0 0 48px; max-width: 48px; padding: 0; }
 .shift-tab.is-on, .toggle.is-on { background: var(--spruce); color: white; }
 .date-chip {
   align-self: flex-start;
@@ -256,6 +258,23 @@ body.signed-in .menu-btn { display: inline-flex; }
   font-size: 1.25rem;
   letter-spacing: 0.03em;
   text-transform: uppercase;
+}
+.crew-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.crew-switch {
+  flex: 0 0 auto;
+  min-height: 44px;
+  min-width: 44px;
+  padding: 0 12px;
+  border: 1px solid var(--spruce);
+  border-radius: 12px;
+  background: white;
+  color: var(--spruce);
+  font-weight: 700;
 }
 
 .arrows { display: flex; gap: 8px; margin-top: 12px; }

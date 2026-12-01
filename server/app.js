@@ -50,6 +50,9 @@ import {
   saveSettings,
   saveSite,
   setNote,
+  addTeam,
+  moveToTeam,
+  scheduleSwitch,
   setPlanStart,
   setPreference,
   setSand,
@@ -174,9 +177,14 @@ async function route(db, method, url, body, user, token) {
   }
   if (method === 'POST' && path === '/api/plan/clear') return { body: clearWorkflow(db, body.date, body.shift, body.workflow) }
   if (method === 'POST' && path === '/api/plan/start') return { body: setPlanStart(db, body.date, body.shift, body.workflow, body.start) }
+  if (method === 'POST' && path === '/api/plan/team') return { body: addTeam(db, body.date, body.shift, body.workflow) }
   if (method === 'POST' && path === '/api/stops') return { body: createStop(db, body) }
   const stopMove = path.match(/^\/api\/stops\/([^/]+)\/move$/)
   if (method === 'POST' && stopMove) return { body: moveStop(db, stopMove[1], Number(body.direction)) }
+  const stopTeam = path.match(/^\/api\/stops\/([^/]+)\/team$/)
+  if (method === 'POST' && stopTeam) return { body: moveToTeam(db, stopTeam[1], body.team) }
+  const stopRelease = path.match(/^\/api\/stops\/([^/]+)\/release$/)
+  if (method === 'POST' && stopRelease) return { body: scheduleSwitch(db, stopRelease[1], body) }
   const stopNote = path.match(/^\/api\/stops\/([^/]+)\/note$/)
   if (method === 'POST' && stopNote) return { body: setNote(db, stopNote[1], body.note) }
   const stopLong = path.match(/^\/api\/stops\/([^/]+)\/long$/)
@@ -278,7 +286,7 @@ function isDispatcherPath(method, path) {
   if (path.startsWith('/api/stops') && method !== 'POST') return true
   if (path.endsWith('/note')) return false
   return [
-    '/api/plan/copy', '/api/plan/copy-from', '/api/plan/clear', '/api/plan/start', '/api/stops', '/api/trigger', '/api/settings', '/api/operators', '/api/machines', '/api/clients', '/api/sites', '/api/export/dispatcher',
+    '/api/plan/copy', '/api/plan/copy-from', '/api/plan/clear', '/api/plan/start', '/api/plan/team', '/api/stops', '/api/trigger', '/api/settings', '/api/operators', '/api/machines', '/api/clients', '/api/sites', '/api/export/dispatcher',
   ].some((prefix) => path === prefix || path.startsWith(`${prefix}/`)) || path.includes('/move') || path.includes('/long') || path.includes('/switch') || path.includes('/export')
 }
 

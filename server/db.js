@@ -93,6 +93,9 @@ const SCHEMA = [
   haul_tag VARCHAR(32) NOT NULL,
   window_start INT,
   window_end INT,
+  push_minutes INT,
+  sand_minutes INT,
+  haul_minutes INT,
   bylaw_earliest INT,
   hazards TEXT,
   area_sqft DOUBLE,
@@ -119,6 +122,7 @@ const SCHEMA = [
   site_id VARCHAR(64) NOT NULL,
   from_site_id VARCHAR(64),
   sort_order INT NOT NULL,
+  team_no INT NOT NULL DEFAULT 1,
   window_start INT NOT NULL,
   window_end INT NOT NULL,
   release_at INT,
@@ -139,6 +143,7 @@ const SCHEMA = [
   operator_id VARCHAR(64) NOT NULL,
   machine_id VARCHAR(64),
   sort_order INT NOT NULL,
+  release_at INT,
   PRIMARY KEY (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
   `CREATE TABLE IF NOT EXISTS tickets (
@@ -181,6 +186,12 @@ const SCHEMA = [
   delivered INT NOT NULL DEFAULT 0,
   created_at VARCHAR(40) NOT NULL,
   PRIMARY KEY (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+  `CREATE TABLE IF NOT EXISTS plan_teams (
+  day_id VARCHAR(64) NOT NULL,
+  workflow VARCHAR(32) NOT NULL,
+  team_no INT NOT NULL,
+  PRIMARY KEY (day_id, workflow, team_no)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
   `CREATE TABLE IF NOT EXISTS plan_starts (
   day_id VARCHAR(64) NOT NULL,
@@ -226,6 +237,31 @@ function migrate(db) {
   ).all().map((row) => row.name)
   if (siteColumns.length && !siteColumns.includes('phone')) {
     db.exec('ALTER TABLE sites ADD COLUMN phone VARCHAR(64)')
+  }
+  for (const column of ['push_minutes', 'sand_minutes', 'haul_minutes']) {
+    if (siteColumns.length && !siteColumns.includes(column)) db.exec(`ALTER TABLE sites ADD COLUMN ${column} INT NULL`)
+  }
+  if (siteColumns.length) {
+    db.exec(`UPDATE sites SET push_minutes = window_end - window_start
+      WHERE push_minutes IS NULL AND window_start IS NOT NULL AND window_end > window_start`)
+    db.exec(`UPDATE sites SET sand_minutes = window_end - window_start
+      WHERE sand_minutes IS NULL AND window_start IS NOT NULL AND window_end > window_start`)
+    db.exec(`UPDATE sites SET haul_minutes = window_end - window_start
+      WHERE haul_minutes IS NULL AND window_start IS NOT NULL AND window_end > window_start`)
+  }
+  const stopColumns = db.prepare(
+    `SELECT COLUMN_NAME AS name FROM information_schema.COLUMNS
+     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'stops'`,
+  ).all().map((row) => row.name)
+  if (stopColumns.length && !stopColumns.includes('team_no')) {
+    db.exec('ALTER TABLE stops ADD COLUMN team_no INT NOT NULL DEFAULT 1')
+  }
+  const crewColumns = db.prepare(
+    `SELECT COLUMN_NAME AS name FROM information_schema.COLUMNS
+     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'crew'`,
+  ).all().map((row) => row.name)
+  if (crewColumns.length && !crewColumns.includes('release_at')) {
+    db.exec('ALTER TABLE crew ADD COLUMN release_at INT NULL')
   }
   const clientColumn = db.prepare(
     `SELECT IS_NULLABLE AS nullable FROM information_schema.COLUMNS
@@ -321,8 +357,8 @@ function seed(db) {
   for (const client of clients) insertClient.run(...client)
 
   const insertSite = db.prepare(`INSERT INTO sites
-    (id, client_id, name, address, push_tag, sand_tag, haul_tag, window_start, window_end, bylaw_earliest, hazards, area_sqft, notes, default_sand_yards, active)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`)
+    (id, client_id, name, address, push_tag, sand_tag, haul_tag, window_start, window_end, push_minutes, sand_minutes, haul_minutes, bylaw_earliest, hazards, area_sqft, notes, default_sand_yards, active)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`)
   const sites = [
     ['site-northgate', 'client-northgate', 'Northgate Plaza', '10420 99 Ave', 'automatic', 'automatic', 'automatic', '05:00', '07:00', null, '', 180000, 'Large front lot and the cart corral.', 2],
     ['site-pinnacle', 'client-pinnacle', 'Pinnacle Industrial', '8201 116 St', 'automatic', 'automatic', 'automatic', '07:00', '09:30', null, '', 240000, 'Yard gates face 116 St.', 1.5],
@@ -334,9 +370,12 @@ function seed(db) {
     ['site-cedar', 'client-clinic', 'Cedar Court Clinic, Clinic Group', '10112 105 Ave', 'automatic', 'automatic', 'off', '08:00', '10:00', null, 'Power lines along the lane', 38000, 'Keep the patient drop-off clear.', 0.75],
   ]
   for (const site of sites) {
+    const start = parseTime(site[7])
+    const end = parseTime(site[8])
+    const span = start != null && end != null && end > start ? end - start : null
     insertSite.run(
       site[0], site[1], site[2], site[3], site[4], site[5], site[6],
-      parseTime(site[7]), parseTime(site[8]), parseTime(site[9]),
+      start, end, span, span, span, parseTime(site[9]),
       site[10], site[11], site[12], site[13],
     )
   }
