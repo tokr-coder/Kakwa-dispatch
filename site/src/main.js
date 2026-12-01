@@ -1491,7 +1491,7 @@ document.addEventListener('click', (event) => {
     return
   }
   const button = event.target.closest('[data-act]')
-  if (!button) return
+  if (!button || button.matches('input, select, textarea')) return
   actions[button.dataset.act]?.(button)
 })
 
