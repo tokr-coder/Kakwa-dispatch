@@ -175,7 +175,10 @@ body.signed-in .menu-btn { display: inline-flex; }
   border: 1px dashed var(--brass);
   background: var(--brass-soft);
   color: var(--brass);
+  font: inherit;
   font-weight: 700;
+  text-align: left;
+  cursor: pointer;
 }
 .date-chip input {
   min-width: 0;

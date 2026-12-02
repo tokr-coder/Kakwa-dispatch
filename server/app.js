@@ -27,6 +27,7 @@ import {
   choices,
   clientCsv,
   claimMachine,
+  closeVisit,
   clock,
   copyPrevious,
   copyWorkflowFromDate,
@@ -34,6 +35,7 @@ import {
   createStop,
   dispatcherCsv,
   endMeter,
+  finishVisit,
   getPlan,
   listMessages,
   listTickets,
@@ -54,6 +56,7 @@ import {
   setNote,
   addTeam,
   moveToTeam,
+  scheduleReturn,
   scheduleSwitch,
   setTeamCrew,
   setPlanStart,
@@ -61,6 +64,7 @@ import {
   setSand,
   setWeather,
   startMeter,
+  startVisit,
   switchSite,
   updateStop,
 } from './plan.js'
@@ -189,6 +193,8 @@ async function route(db, method, url, body, user, token) {
   if (method === 'POST' && stopTeam) return { body: moveToTeam(db, stopTeam[1], body.team) }
   const stopRelease = path.match(/^\/api\/stops\/([^/]+)\/release$/)
   if (method === 'POST' && stopRelease) return { body: scheduleSwitch(db, stopRelease[1], body) }
+  const stopReturn = path.match(/^\/api\/stops\/([^/]+)\/return$/)
+  if (method === 'POST' && stopReturn) return { body: scheduleReturn(db, stopReturn[1]) }
   const stopNote = path.match(/^\/api\/stops\/([^/]+)\/note$/)
   if (method === 'POST' && stopNote) return { body: setNote(db, stopNote[1], body.note) }
   const stopLong = path.match(/^\/api\/stops\/([^/]+)\/long$/)
@@ -239,6 +245,15 @@ async function route(db, method, url, body, user, token) {
   }
   if (method === 'POST' && path === '/api/operator/machine') {
     return { body: claimMachine(db, { ...body, operatorId: actingOperator(user, body.operatorId) }) }
+  }
+  if (method === 'POST' && path === '/api/operator/start') {
+    return { body: startVisit(db, { ...body, operatorId: actingOperator(user, body.operatorId) }) }
+  }
+  if (method === 'POST' && path === '/api/operator/finish') {
+    return { body: finishVisit(db, { ...body, operatorId: actingOperator(user, body.operatorId) }) }
+  }
+  if (method === 'POST' && path === '/api/operator/close') {
+    return { body: closeVisit(db, { ...body, operatorId: actingOperator(user, body.operatorId) }) }
   }
   if (method === 'POST' && path === '/api/clock') {
     const operatorId = actingOperator(user, body.operatorId)
@@ -295,7 +310,7 @@ function isDispatcherPath(method, path) {
   if (path.endsWith('/note')) return false
   return [
     '/api/plan/copy', '/api/plan/copy-from', '/api/plan/clear', '/api/plan/start', '/api/plan/stop', '/api/plan/team', '/api/plan/crew', '/api/stops', '/api/trigger', '/api/settings', '/api/operators', '/api/machines', '/api/clients', '/api/sites', '/api/export/dispatcher',
-  ].some((prefix) => path === prefix || path.startsWith(`${prefix}/`)) || path.includes('/move') || path.includes('/long') || path.includes('/switch') || path.includes('/export')
+  ].some((prefix) => path === prefix || path.startsWith(`${prefix}/`)) || path.includes('/move') || path.includes('/long') || path.includes('/switch') || path.includes('/return') || path.includes('/export')
 }
 
 function actingOperator(user, requested) {

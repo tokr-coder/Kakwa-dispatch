@@ -563,3 +563,94 @@ test('a dispatcher can stop a triggered day, and the operator clocks in on a cla
   assert.equal(late.status, 400)
   assert.match(late.payload.error, /The day is stopped/)
 })
+
+test('pulling the trigger starts only the shift that was chosen', async () => {
+  const api = client()
+  await api('/api/auth/login', { method: 'POST', body: { email: 'dispatcher@kakwa.example', password: 'spruce-day-shift' } })
+  const date = addDays(today, 37)
+  const morning = await api('/api/stops', { method: 'POST', body: {
+    date, shift: 'morning', workflow: 'pushing', siteId: 'site-northgate', operatorIds: ['op-1'],
+  } })
+  assert.equal(morning.status, 200, morning.payload.error)
+  const night = await api('/api/stops', { method: 'POST', body: {
+    date, shift: 'night', workflow: 'pushing', siteId: 'site-horizon', operatorIds: ['op-2'],
+  } })
+  assert.equal(night.status, 200, night.payload.error)
+  const go = await api('/api/trigger', { method: 'POST', body: { date, shift: 'morning', snow: 3 } })
+  assert.equal(go.payload.result, 'go')
+  const day = await api('/api/plan?date=' + date + '&shift=morning')
+  const other = await api('/api/plan?date=' + date + '&shift=night')
+  assert.equal(day.payload.day.triggerResult, 'go')
+  assert.equal(other.payload.day?.triggerResult || '', '')
+  assert.equal(other.payload.stops.length, 1)
+})
+
+test('a leave time puts the same site back later as a return', async () => {
+  const api = client()
+  await api('/api/auth/login', { method: 'POST', body: { email: 'dispatcher@kakwa.example', password: 'spruce-day-shift' } })
+  const date = addDays(today, 38)
+  const first = await api('/api/stops', { method: 'POST', body: {
+    date, workflow: 'pushing', siteId: 'site-northgate', operatorIds: ['op-1'], releaseAt: '06:00',
+  } })
+  assert.equal(first.status, 200, first.payload.error)
+  const operator = client()
+  await operator('/api/auth/login', { method: 'POST', body: { email: 'operator1@kakwa.example', password: 'operator-1-day' } })
+  const denied = await operator('/api/stops/' + first.payload.stop.id + '/return', { method: 'POST', body: {} })
+  assert.equal(denied.status, 403)
+  const back = await api('/api/stops/' + first.payload.stop.id + '/return', { method: 'POST', body: {} })
+  assert.equal(back.status, 200, back.payload.error)
+  const stops = back.payload.stops.filter((stop) => stop.workflow === 'pushing')
+  const again = stops.find((stop) => stop.isReturn)
+  assert.equal(again.siteId, 'site-northgate')
+  assert.equal(again.returnOf, first.payload.stop.id)
+  assert.notEqual(again.id, first.payload.stop.id)
+  const repeat = await api('/api/stops/' + first.payload.stop.id + '/return', { method: 'POST', body: {} })
+  assert.equal(repeat.status, 400)
+  assert.match(repeat.payload.error, /already on the plan/)
+})
+
+test('the operator moves one step at a time, and a partial stop comes back', async () => {
+  const api = client()
+  await api('/api/auth/login', { method: 'POST', body: { email: 'dispatcher@kakwa.example', password: 'spruce-day-shift' } })
+  const date = addDays(today, 39)
+  const first = await api('/api/stops', { method: 'POST', body: {
+    date, workflow: 'pushing', siteId: 'site-northgate', operatorIds: ['op-1'],
+  } })
+  assert.equal(first.status, 200, first.payload.error)
+  const second = await api('/api/stops', { method: 'POST', body: {
+    date, workflow: 'pushing', siteId: 'site-pinnacle',
+  } })
+  assert.equal(second.status, 200, second.payload.error)
+  const go = await api('/api/trigger', { method: 'POST', body: { date, snow: 3 } })
+  assert.equal(go.payload.result, 'go')
+  const operator = client()
+  await operator('/api/auth/login', { method: 'POST', body: { email: 'operator1@kakwa.example', password: 'operator-1-day' } })
+  const begin = await operator('/api/operator?date=' + date)
+  assert.equal(begin.payload.shiftStep.step, 'machine')
+  const claimed = await operator('/api/operator/machine', { method: 'POST', body: { date, machineId: 'ld-19' } })
+  assert.equal(claimed.payload.shiftStep.step, 'start')
+  assert.equal(claimed.payload.shiftStep.site.siteName.includes('Northgate'), true)
+  const started = await operator('/api/operator/start', { method: 'POST', body: { stopId: claimed.payload.shiftStep.site.id } })
+  assert.equal(started.status, 200, started.payload.error)
+  assert.equal(started.payload.shiftStep.step, 'start-meter')
+  const reading = await operator('/api/meters/start', { method: 'POST', body: {
+    stopId: claimed.payload.shiftStep.site.id, machineId: 'ld-19', readings: { hours: 1102.4 },
+  } })
+  assert.equal(reading.status, 200, reading.payload.error)
+  const midway = await operator('/api/operator?date=' + date)
+  assert.equal(midway.payload.shiftStep.step, 'finish')
+  const partial = await operator('/api/operator/finish', { method: 'POST', body: {
+    stopId: claimed.payload.shiftStep.site.id, outcome: 'partial',
+  } })
+  assert.equal(partial.payload.shiftStep.step, 'end-meter')
+  const closed = await operator('/api/operator/close', { method: 'POST', body: {
+    stopId: claimed.payload.shiftStep.site.id, readings: { hours: 1103 },
+  } })
+  assert.equal(closed.status, 200, closed.payload.error)
+  assert.equal(closed.payload.shiftStep.step, 'start')
+  assert.equal(closed.payload.shiftStep.site.siteName.includes('Pinnacle'), true)
+  const plan = await api('/api/plan?date=' + date)
+  const back = plan.payload.stops.find((stop) => stop.isReturn)
+  assert.equal(back.siteId, 'site-northgate')
+  assert.equal(back.returnOf, first.payload.stop.id)
+})

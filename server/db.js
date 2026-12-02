@@ -137,6 +137,10 @@ const SCHEMA = [
   overrun_minutes INT NOT NULL DEFAULT 0,
   loads INT,
   driver_note TEXT,
+  return_of VARCHAR(64),
+  outcome VARCHAR(16),
+  started_at VARCHAR(40),
+  ended_at VARCHAR(40),
   PRIMARY KEY (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
   `CREATE TABLE IF NOT EXISTS crew (
@@ -222,6 +226,14 @@ const SCHEMA = [
   start_minute INT NOT NULL,
   PRIMARY KEY (day_id, workflow)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+  `CREATE TABLE IF NOT EXISTS operator_shifts (
+  day_id VARCHAR(64) NOT NULL,
+  operator_id VARCHAR(64) NOT NULL,
+  machine_id VARCHAR(64),
+  pending_stop_id VARCHAR(64),
+  pending_outcome VARCHAR(16),
+  PRIMARY KEY (day_id, operator_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
   `CREATE TABLE IF NOT EXISTS push_subscriptions (
   id VARCHAR(512) NOT NULL,
   user_id VARCHAR(64) NOT NULL,
@@ -281,6 +293,10 @@ function migrate(db) {
   ).all().map((row) => row.name)
   if (stopColumns.length && !stopColumns.includes('team_no')) {
     db.exec('ALTER TABLE stops ADD COLUMN team_no INT NOT NULL DEFAULT 1')
+  }
+  for (const column of ['return_of VARCHAR(64)', 'outcome VARCHAR(16)', 'started_at VARCHAR(40)', 'ended_at VARCHAR(40)']) {
+    const name = column.split(' ')[0]
+    if (stopColumns.length && !stopColumns.includes(name)) db.exec(`ALTER TABLE stops ADD COLUMN ${column}`)
   }
   const crewColumns = db.prepare(
     `SELECT COLUMN_NAME AS name FROM information_schema.COLUMNS
