@@ -284,6 +284,55 @@ function startingTeam(workflow, operatorId) {
   return ''
 }
 
+function planLabel(workflow) {
+  return state.plan?.workflows?.find((item) => item.id === workflow)?.label || workflow
+}
+
+function rangesHit(left, right) {
+  if (left.marker && right.marker) return left.start === right.start
+  if (left.marker) return right.start <= left.start && left.start < right.end
+  if (right.marker) return left.start <= right.start && right.start < left.end
+  return left.start < right.end && right.start < left.end
+}
+
+function busyRanges(workflow, operatorId, prospectiveTeam) {
+  const plan = state.plan
+  if (!plan) return []
+  const stops = (plan.stops || []).filter((stop) => stop.workflow === workflow)
+  if (stops.length) {
+    const ranges = []
+    for (const stop of stops) {
+      if (prospectiveTeam && (stop.team || 1) !== prospectiveTeam) continue
+      const seat = prospectiveTeam ? null : (stop.crew || []).find((item) => item.operatorId === operatorId)
+      if (!prospectiveTeam && !seat) continue
+      const start = minutesOf(stop.windowStart)
+      let end = minutesOf(stop.windowEnd)
+      const release = minutesOf(seat?.releaseAt || stop.releaseAt)
+      if (Number.isFinite(release)) end = Math.min(end, release)
+      if (Number.isFinite(start) && Number.isFinite(end) && start < end) ranges.push({ start, end })
+    }
+    return ranges
+  }
+  const onCrew = prospectiveTeam
+    ? true
+    : Object.values(plan.teamCrew?.[workflow] || {}).some((seats) => (seats || []).some((seat) => seat.operatorId === operatorId))
+  if (!onCrew) return []
+  const start = minutesOf(plan.starts?.[workflow])
+  if (!Number.isFinite(start)) return []
+  return [{ start, end: start, marker: true }]
+}
+
+function otherPlan(workflow, operatorId) {
+  const mine = busyRanges(workflow, operatorId, currentTeam(workflow))
+  if (!mine.length) return ''
+  for (const other of ['pushing', 'sanding', 'hauling']) {
+    if (other === workflow) continue
+    const theirs = busyRanges(other, operatorId)
+    if (mine.some((left) => theirs.some((right) => rangesHit(left, right)))) return planLabel(other)
+  }
+  return ''
+}
+
 function startingCrewMessage(label, team) {
   return `${label} already starts on Team ${team}. Switch Job moves them to another team.`
 }
@@ -367,13 +416,14 @@ function crewDialog(workflow, plan) {
         <p>Team ${currentTeam(workflow)}. This is who starts the day.</p>
         <div class="stack">${catalog.operators.map((person) => {
           const elsewhere = startingTeam(workflow, person.id)
+          const planName = elsewhere ? '' : otherPlan(workflow, person.id)
           const machineField = plan.settings.machineAssignment ? `<label class="field crew-machine" data-for="${esc(person.id)}" ${selected.has(person.id) ? '' : 'hidden'}><span>${esc(person.label)}</span><select name="machine:${esc(person.id)}">
             <option value="">No machine</option>
             ${machines.map((machine) => `<option value="${esc(machine.id)}" ${crew.find((seat) => seat.operatorId === person.id)?.machineId === machine.id ? 'selected' : ''}>${esc(machine.code)}</option>`).join('')}
           </select></label>` : ''
-          return `<button type="button" class="tap ${selected.has(person.id) ? 'is-on' : ''}" data-act="toggle-crew" data-id="${esc(person.id)}" data-name="${esc(person.label)}" ${elsewhere ? `data-taken="1" data-team="${esc(elsewhere)}"` : ''}>
+          return `<button type="button" class="tap ${selected.has(person.id) ? 'is-on' : ''}" data-act="toggle-crew" data-id="${esc(person.id)}" data-name="${esc(person.label)}" ${elsewhere ? `data-taken="1" data-team="${esc(elsewhere)}"` : planName ? `data-taken="1" data-plan="${esc(planName)}"` : ''}>
             <span class="tap-title">${esc(person.label)}</span>
-            ${elsewhere ? `<span class="muted">already on Team ${esc(elsewhere)}</span>` : ''}
+            ${elsewhere ? `<span class="muted">already on Team ${esc(elsewhere)}</span>` : planName ? `<span class="muted">already on ${esc(planName)}</span>` : ''}
           </button>${machineField}`
         }).join('')}</div>
         <button class="primary" type="submit">Save crew</button>
@@ -667,12 +717,14 @@ async function operatorStep(workflow) {
     body: `${pairingText(draft.operatorIds) ? `<p class="banner">${esc(pairingText(draft.operatorIds))}</p>` : ''}
       <div class="stack">${result.payload.operators.map((person) => {
         const elsewhere = startingTeam(workflow, person.id)
-        return `<button type="button" class="tap ${draft.operatorIds.includes(person.id) ? 'is-on' : ''}" data-act="toggle-operator" data-id="${person.id}" data-name="${esc(person.label)}" ${elsewhere ? `data-taken="1" data-team="${esc(elsewhere)}"` : ''} ${person.state === 'taken' ? 'disabled' : ''}>
+        const onPlan = !elsewhere && person.onPlan
+        return `<button type="button" class="tap ${draft.operatorIds.includes(person.id) ? 'is-on' : ''}" data-act="toggle-operator" data-id="${person.id}" data-name="${esc(person.label)}" ${elsewhere ? `data-taken="1" data-team="${esc(elsewhere)}"` : onPlan ? `data-taken="1" data-plan="${esc(person.where)}"` : ''} ${person.state === 'taken' ? 'disabled' : ''}>
         <span class="tap-title">${esc(person.label)}</span>
         <span class="muted">${esc(person.experience)}</span>
         ${elsewhere ? `<span class="muted">${esc(startingCrewMessage(person.label, elsewhere))}</span>` : ''}
         ${person.suggested ? '<span class="muted">Usual crew</span>' : ''}
-        ${person.state === 'taken' ? `<span class="muted">On ${esc(person.where)} in this window</span>` : ''}
+        ${onPlan ? `<span class="muted">already on ${esc(person.where)}</span>` : ''}
+        ${person.state === 'taken' && !onPlan ? `<span class="muted">On ${esc(person.where)} in this window</span>` : ''}
         ${person.state === 'coming' ? `<span class="muted">Coming from ${esc(person.where)}</span>` : ''}
         ${person.where && person.state === 'free' ? `<span class="muted">Also at ${esc(person.where)}</span>` : ''}
       </button>`
@@ -1534,6 +1586,7 @@ const actions = {
     go(`#/plan/${button.dataset.workflow}`, 'Copied that plan.')
   },
   'toggle-operator'(button) {
+    if (button.dataset.plan) return fail(`${button.dataset.name} is already on ${button.dataset.plan}.`)
     if (button.dataset.taken) return fail(startingCrewMessage(button.dataset.name, button.dataset.team))
     const id = button.dataset.id
     const list = state.draft.operatorIds
@@ -1747,6 +1800,7 @@ const actions = {
     go('#/operator', 'Ending reading saved.')
   },
   'toggle-crew'(button) {
+    if (button.dataset.plan) return fail(`${button.dataset.name} is already on ${button.dataset.plan}.`)
     if (button.dataset.taken) return fail(`already on Team ${button.dataset.team}`)
     button.classList.toggle('is-on')
     const field = document.querySelector(`.crew-machine[data-for="${button.dataset.id}"]`)

@@ -87,7 +87,7 @@ test('a bylaw warning stays on the stop, and the next site keeps the team crew',
     date, workflow: 'sanding', siteId: 'site-riverstone', windowStart: '05:15', windowEnd: '06:00', operatorIds: ['op-1'],
   } })
   assert.equal(overlap.status, 400)
-  assert.match(overlap.payload.error, /Operator 1/)
+  assert.match(overlap.payload.error, /Operator 1 is already on Pushing/)
   const pair = await api('/api/stops', { method: 'POST', body: {
     date, workflow: 'pushing', siteId: 'site-horizon', windowStart: '09:00', windowEnd: '11:00', operatorIds: ['op-3', 'op-5'],
   } })
@@ -763,6 +763,47 @@ test('a site locks only after work has begun', async () => {
   const kept = plan.payload.stops.find((stop) => stop.id === third.payload.stop.id)
   assert.equal(kept.releaseAt, kept.windowEnd)
   assert.equal(plan.payload.stops.find((stop) => stop.id === second.payload.stop.id).startedAt !== '', true)
+})
+
+test('choosing crew refuses an operator already on another plan at the same time', async () => {
+  const api = client()
+  await api('/api/auth/login', { method: 'POST', body: { email: 'dispatcher@kakwa.example', password: 'spruce-day-shift' } })
+  const date = addDays(today, 44)
+  for (const workflow of ['pushing', 'sanding', 'hauling']) {
+    const started = await api('/api/plan/start', { method: 'POST', body: { date, workflow, start: '05:00' } })
+    assert.equal(started.status, 200, started.payload.error)
+  }
+  const pushing = await api('/api/plan/crew', { method: 'POST', body: { date, workflow: 'pushing', team: 1, operatorIds: ['op-1'] } })
+  assert.equal(pushing.status, 200, pushing.payload.error)
+  const sanding = await api('/api/plan/crew', { method: 'POST', body: { date, workflow: 'sanding', team: 1, operatorIds: ['op-1'] } })
+  assert.equal(sanding.status, 400)
+  assert.match(sanding.payload.error, /Operator 1 is already on Pushing/)
+  const hauling = await api('/api/plan/crew', { method: 'POST', body: { date, workflow: 'hauling', team: 1, operatorIds: ['op-1'] } })
+  assert.equal(hauling.status, 400)
+  assert.match(hauling.payload.error, /already on Pushing/)
+  const later = await api('/api/plan/start', { method: 'POST', body: { date, workflow: 'sanding', start: '12:00' } })
+  assert.equal(later.status, 200, later.payload.error)
+  const after = await api('/api/plan/crew', { method: 'POST', body: { date, workflow: 'sanding', team: 1, operatorIds: ['op-1'] } })
+  assert.equal(after.status, 200, after.payload.error)
+  const back = await api('/api/plan/start', { method: 'POST', body: { date, workflow: 'sanding', start: '05:00' } })
+  assert.equal(back.status, 400)
+  assert.match(back.payload.error, /already on Pushing/)
+
+  const dated = addDays(today, 45)
+  const push = await api('/api/stops', { method: 'POST', body: { date: dated, workflow: 'pushing', siteId: 'site-northgate', operatorIds: ['op-2'] } })
+  assert.equal(push.status, 200, push.payload.error)
+  const blocked = await api('/api/stops', { method: 'POST', body: {
+    date: dated, workflow: 'hauling', siteId: 'site-northgate', operatorIds: ['op-2'], travelMinutes: 20, loadMinutes: 20, unloadMinutes: 20,
+  } })
+  assert.equal(blocked.status, 400)
+  assert.match(blocked.payload.error, /Operator 2 is already on Pushing/)
+  const choices = await api(`/api/choices?date=${dated}&workflow=sanding&start=05:00&end=07:00`)
+  const person = choices.payload.operators.find((item) => item.id === 'op-2')
+  assert.equal(person.state, 'taken')
+  assert.equal(person.onPlan, true)
+  assert.equal(person.where, 'Pushing')
+  const night = await api('/api/stops', { method: 'POST', body: { date: dated, shift: 'night', workflow: 'sanding', siteId: 'site-cedar', operatorIds: ['op-2'] } })
+  assert.equal(night.status, 200, night.payload.error)
 })
 
 test('clear all plans keeps the catalog and accounts', async () => {

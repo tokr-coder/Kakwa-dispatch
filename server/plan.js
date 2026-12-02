@@ -479,11 +479,20 @@ function earliestRelease(db, stop, operatorId) {
   return Math.min(...marks)
 }
 
+function windowHits(db, stop, operatorId, window) {
+  const span = presence(db, stop, operatorId)
+  if (!span) return false
+  const end = window.release != null && window.release < window.end ? window.release : window.end
+  return span.start < end && window.start < span.end
+}
+
 function operatorChoice(db, operator, workflow, window, stops) {
   const hasSeat = (stop) => crewFor(db, stop.id).some((seat) => seat.operator_id === operator.id)
   const suggested = suggestedOperator(operator, workflow)
+  const otherHit = stops.find((stop) => stop.workflow !== workflow && windowHits(db, stop, operator.id, window))
+  if (otherHit) return { state: 'taken', where: workflowById(otherHit.workflow).label, onPlan: true, suggested }
   if (workflow === 'sanding') {
-    return { state: 'free', where: alsoOn(db, stops, window, hasSeat), suggested }
+    return { state: 'free', where: alsoOn(db, stops.filter((stop) => stop.workflow === 'sanding'), window, hasSeat), suggested, onPlan: false }
   }
   const hit = stops.find((stop) => seatBlocked(stop, window, hasSeat, earliestRelease(db, stop, operator.id)))
   if (!hit) {
@@ -611,7 +620,8 @@ export function createStop(db, input) {
       db.prepare(`UPDATE stops SET status = 'go', released_start = ? WHERE id = ?`).run(placed.window_start, stopId)
     }
     applyTeamCrew(db, day.id, workflow.id)
-    const message = conflictMessage(db, day.id)
+    assertNotOnAnotherPlan(db, day.id, workflow.id, crewFor(db, stopId).map((seat) => seat.operator_id))
+    const message = conflictMessage(db, day.id, workflow.id)
     if (message) throw new HttpError(400, message)
     db.exec('COMMIT')
   } catch (error) {
@@ -656,7 +666,7 @@ export function updateStop(db, id, input) {
     ensurePlanStart(db, day.id, existing.workflow)
     retimeWorkflow(db, day.id, existing.workflow)
     applyTeamCrew(db, day.id, existing.workflow)
-    const message = conflictMessage(db, day.id)
+    const message = conflictMessage(db, day.id, existing.workflow)
     if (message) throw new HttpError(400, message)
     db.exec('COMMIT')
   } catch (error) {
@@ -707,7 +717,45 @@ function timesOverlap(left, right) {
   return left.start < right.end && right.start < left.end
 }
 
-export function conflictMessage(db, dayId) {
+function rangesHit(left, right) {
+  if (left.marker && right.marker) return left.start === right.start
+  if (left.marker) return right.start <= left.start && left.start < right.end
+  if (right.marker) return left.start <= right.start && right.start < left.end
+  return timesOverlap(left, right)
+}
+
+function occupiedRanges(db, dayId, workflow, operatorId) {
+  const stops = stopsFor(db, dayId, workflow)
+  if (stops.length) {
+    const ranges = []
+    for (const stop of stops) {
+      const span = presence(db, stop, operatorId)
+      if (span) ranges.push({ start: span.start, end: span.end })
+    }
+    return ranges
+  }
+  const onCrew = db.prepare('SELECT 1 FROM team_crew WHERE day_id = ? AND workflow = ? AND operator_id = ? LIMIT 1').get(dayId, workflow, operatorId)
+  if (!onCrew) return []
+  const start = readPlanStart(db, dayId, workflow)
+  if (start == null) return []
+  return [{ start, end: start, marker: true }]
+}
+
+function assertNotOnAnotherPlan(db, dayId, workflow, operatorIds) {
+  for (const operatorId of operatorIds) {
+    const mine = occupiedRanges(db, dayId, workflow, operatorId)
+    if (!mine.length) continue
+    for (const other of ['pushing', 'sanding', 'hauling']) {
+      if (other === workflow) continue
+      const theirs = occupiedRanges(db, dayId, other, operatorId)
+      if (!mine.some((left) => theirs.some((right) => rangesHit(left, right)))) continue
+      const label = db.prepare('SELECT label FROM operators WHERE id = ?').get(operatorId)?.label || 'That operator'
+      throw new HttpError(400, `${label} is already on ${workflowById(other).label}.`)
+    }
+  }
+}
+
+export function conflictMessage(db, dayId, editingWorkflow = '') {
   const stops = stopsFor(db, dayId)
   for (let i = 0; i < stops.length; i += 1) {
     for (let j = i + 1; j < stops.length; j += 1) {
@@ -722,6 +770,10 @@ export function conflictMessage(db, dayId) {
         const left = presence(db, a, seat.operator_id)
         const right = presence(db, b, seat.operator_id)
         if (!left || !right || !timesOverlap(left, right)) continue
+        if (a.workflow !== b.workflow) {
+          const named = editingWorkflow === a.workflow ? b.workflow : editingWorkflow === b.workflow ? a.workflow : (left.start <= right.start ? a.workflow : b.workflow)
+          return `${seat.operator_label} is already on ${workflowById(named).label}.`
+        }
         const where = siteName(db, left.start <= right.start ? b.site_id : a.site_id)
         return `${seat.operator_label} is already on ${where} in that window.`
       }
@@ -759,7 +811,7 @@ export function moveStop(db, stopId, direction) {
     retimeWorkflow(db, stop.day_id, stop.workflow)
     rememberTeamCrew(db, stop.day_id, stop.workflow)
     applyTeamCrew(db, stop.day_id, stop.workflow)
-    const message = conflictMessage(db, stop.day_id)
+    const message = conflictMessage(db, stop.day_id, stop.workflow)
     if (message) throw new HttpError(400, message)
     db.exec('COMMIT')
   } catch (error) {
@@ -815,7 +867,9 @@ export function setPlanStart(db, date, shift, workflowId, value) {
     writePlanStart(db, day.id, workflow.id, start)
     retimeWorkflow(db, day.id, workflow.id)
     applyTeamCrew(db, day.id, workflow.id)
-    const message = conflictMessage(db, day.id)
+    const crewIds = db.prepare('SELECT DISTINCT operator_id FROM team_crew WHERE day_id = ? AND workflow = ?').all(day.id, workflow.id).map((row) => row.operator_id)
+    assertNotOnAnotherPlan(db, day.id, workflow.id, crewIds)
+    const message = conflictMessage(db, day.id, workflow.id)
     if (message) throw new HttpError(400, message)
     db.exec('COMMIT')
   } catch (error) {
@@ -892,7 +946,7 @@ export function moveToTeam(db, stopId, teamNo) {
     db.prepare('UPDATE stops SET team_no = ?, sort_order = ? WHERE id = ?').run(team, sort, stop.id)
     retimeWorkflow(db, stop.day_id, stop.workflow)
     applyTeamCrew(db, stop.day_id, stop.workflow)
-    const message = conflictMessage(db, stop.day_id)
+    const message = conflictMessage(db, stop.day_id, stop.workflow)
     if (message) throw new HttpError(400, message)
     db.exec('COMMIT')
   } catch (error) {
@@ -942,7 +996,7 @@ export function scheduleSwitch(db, stopId, input) {
       )
     }
     applyTeamCrew(db, stop.day_id, stop.workflow)
-    const message = conflictMessage(db, stop.day_id)
+    const message = conflictMessage(db, stop.day_id, stop.workflow)
     if (message) throw new HttpError(400, message)
     db.exec('COMMIT')
   } catch (error) {
@@ -974,7 +1028,8 @@ export function setTeamCrew(db, date, shift, workflowId, teamNo, input) {
     assertStartingCrewFree(db, day.id, workflow.id, team, operatorIds)
     writeTeamCrew(db, day.id, workflow.id, team, operatorIds.map((operatorId) => ({ operatorId, machineId: machines[operatorId] || null })))
     applyTeamCrew(db, day.id, workflow.id)
-    const message = conflictMessage(db, day.id)
+    assertNotOnAnotherPlan(db, day.id, workflow.id, operatorIds)
+    const message = conflictMessage(db, day.id, workflow.id)
     if (message) throw new HttpError(400, message)
     db.exec('COMMIT')
   } catch (error) {
@@ -1058,7 +1113,7 @@ export function runLong(db, stopId, minutes) {
       if (!shares) continue
       db.prepare('UPDATE stops SET window_start = ?, window_end = ? WHERE id = ?').run(later.window_start + extra, later.window_end + extra, later.id)
     }
-    const message = conflictMessage(db, stop.day_id)
+    const message = conflictMessage(db, stop.day_id, stop.workflow)
     if (message) throw new HttpError(400, message)
     db.exec('COMMIT')
   } catch (error) {
@@ -1104,7 +1159,7 @@ export function switchSite(db, { stopId, operatorId, siteId, windowStart, reason
     db.prepare('INSERT INTO crew (id, stop_id, operator_id, machine_id, sort_order) VALUES (?, ?, ?, ?, 1)').run(
       randomUUID(), newId, operatorId, seat.machine_id,
     )
-    const message = conflictMessage(db, stop.day_id)
+    const message = conflictMessage(db, stop.day_id, stop.workflow)
     if (message) throw new HttpError(400, message)
     const text = `Go. ${workflow.label} at ${site.name}. Start ${labelTime(start)}. ${reason || 'Plan changed.'}`.replace(/\s+/g, ' ').trim()
     notifyOperator(db, day, operatorId, 'switch', text)
@@ -1776,7 +1831,7 @@ export function scheduleReturn(db, stopId, { fromOperator = false } = {}) {
       retimeWorkflow(db, day.id, stop.workflow)
       applyTeamCrew(db, day.id, stop.workflow)
     }
-    const message = conflictMessage(db, day.id)
+    const message = conflictMessage(db, day.id, stop.workflow)
     if (message) throw new HttpError(400, message)
     db.exec('COMMIT')
   } catch (error) {
