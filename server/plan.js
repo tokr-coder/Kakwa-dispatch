@@ -388,6 +388,7 @@ export function publicStop(db, stop, settings = getSettings(db)) {
     isReturn: Boolean(stop.return_of),
     outcome: stop.outcome || '',
     startedAt: stop.started_at || '',
+    endedAt: stop.ended_at || '',
     hasReturn: Boolean(db.prepare('SELECT id FROM stops WHERE return_of = ? LIMIT 1').get(stop.id)),
     hazards: site.hazards || '',
     notes: site.notes || '',
@@ -1644,7 +1645,13 @@ export function operatorPlan(db, operatorId, date, shift = 'morning') {
       ? db.prepare('SELECT clock_in, clock_in_2 FROM tickets WHERE day_id = ? AND site_id = ? AND workflow = ?').get(day.id, stop.siteId, stop.workflow)
       : null
     const clockIn = stop.isReturn ? (stop.startedAt || ticket?.clock_in_2) : (stop.startedAt || ticket?.clock_in)
-    return { ...stop, started: Boolean(clockIn), clockInLabel: labelClock(clockIn) }
+    return {
+      ...stop,
+      started: Boolean(clockIn),
+      clockInLabel: labelClock(clockIn),
+      startedLabel: labelClock(stop.startedAt),
+      endedLabel: labelClock(stop.endedAt),
+    }
   })
   const operator = db.prepare('SELECT * FROM operators WHERE id = ?').get(operatorId)
   const machineChoices = day && day.trigger_result === 'go' && !day.stopped_at ? openMachines(db, day.id, operatorId, mine) : []

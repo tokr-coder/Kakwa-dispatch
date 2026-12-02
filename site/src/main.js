@@ -1135,6 +1135,48 @@ function stepTitle(step) {
   return 'Your sites'
 }
 
+function clockLabel(value) {
+  const total = minutesOf(value)
+  if (!Number.isFinite(total)) return ''
+  const hour24 = Math.floor(total / 60) % 24
+  const minute = total % 60
+  const suffix = hour24 >= 12 ? 'PM' : 'AM'
+  const hour = hour24 % 12 || 12
+  return `${hour}:${String(minute).padStart(2, '0')} ${suffix}`
+}
+
+function timelineOpen(stopId, nextId) {
+  const saved = state.timelineOpen?.[stopId]
+  if (saved != null) return saved
+  return stopId === nextId
+}
+
+function operatorTimeline(plan, step) {
+  const nextId = step.site?.id || ''
+  const me = currentOperatorId()
+  return `<div class="timeline">${plan.stops.map((stop) => {
+    const open = timelineOpen(stop.id, nextId)
+    const done = Boolean(stop.endedAt)
+    const name = stop.isReturn ? `Return · ${stop.siteName}` : stop.siteName
+    const when = done ? `Done · ${stop.startedLabel || '—'}–${stop.endedLabel || '—'}` : (stop.windowLabel || '')
+    const others = (stop.crew || []).filter((seat) => seat.operatorId !== me).map((seat) => seat.operatorLabel)
+    return `<div class="timeline-stop">
+      <button type="button" class="line-toggle" data-act="toggle-timeline" data-id="${esc(stop.id)}" aria-expanded="${open ? 'true' : 'false'}" aria-label="${esc(name)}, ${open ? 'hide' : 'show'} details">
+        <span class="line-copy"><span class="line-name">${esc(name)}</span><span class="line-when">${esc(when)}</span></span>
+        <span class="line-mark" aria-hidden="true">${open ? 'Hide' : 'Show'}</span>
+      </button>
+      ${open ? `<div class="line-card">
+        <p>Expected start ${esc(clockLabel(stop.windowStart))}</p>
+        <p>Expected end ${esc(clockLabel(stop.windowEnd))}</p>
+        <p><span class="muted">Hazards</span> ${esc(stop.hazards || 'None')}</p>
+        <p><span class="muted">Notes</span> ${esc(stop.notes || 'None')}</p>
+        <p><span class="muted">With you</span> ${esc(others.length ? others.join(', ') : 'Just you')}</p>
+        ${done ? '' : `<button type="button" class="primary" data-act="start-site" data-id="${esc(stop.id)}" data-name="${esc(stop.siteName)}">Start ${esc(name)}</button>`}
+      </div>` : ''}
+    </div>`
+  }).join('')}</div>`
+}
+
 function wizardBody(plan) {
   const step = plan.shiftStep || { step: 'waiting', machine: null, site: null, others: [] }
   const site = step.site
@@ -1147,6 +1189,9 @@ function wizardBody(plan) {
     return groups.map((group) => group.machines.length
       ? group.machines.map((item) => `<button type="button" class="tap" data-act="claim-machine" data-id="${esc(item.id)}" data-code="${esc(item.code)}"><span class="tap-title">${esc(item.code)}</span><span class="muted">${esc(group.label)}</span></button>`).join('')
       : `<p class="muted">No ${esc(group.label.toLowerCase())} is free.</p>`).join('')
+  }
+  if ((step.step === 'start' && site && plan.stops.some((stop) => stop.endedAt)) || step.step === 'done') {
+    return `${step.step === 'done' ? '<p class="ok">That is the list.</p>' : ''}${operatorTimeline(plan, step)}`
   }
   if (step.step === 'start' && site) {
     const others = (step.others || []).map((item) => `<button type="button" class="tap" data-act="start-site" data-id="${esc(item.id)}" data-name="${esc(item.siteName)}"><span class="tap-title">Start ${esc(item.siteName)}</span>${item.isReturn ? '<span class="muted">Return</span>' : '<span class="muted">Skip to this site</span>'}</button>`).join('')
@@ -1177,7 +1222,6 @@ function wizardBody(plan) {
         <button class="primary" type="submit">Save ending reading</button>
       </form>`
   }
-  if (step.step === 'done') return '<p class="ok">That is the list.</p>'
   return `${plan.day?.triggerResult ? '' : '<p class="muted">The day has not started.</p>'}
     ${plan.stops.map((stop) => `<p class="tap"><span class="tap-title">${esc(stop.isReturn ? `Return · ${stop.siteName}` : stop.siteName)}</span><span class="muted">${esc(stop.windowLabel)}</span></p>`).join('') || '<p class="empty">Nothing assigned.</p>'}
     <form class="stack" data-form="weather">
@@ -1199,9 +1243,10 @@ async function operatorHome() {
   const operatorId = currentOperatorId()
   const plan = (await api(shiftQuery(`/api/operator?date=${state.date}&operatorId=${operatorId}`))).payload
   const step = plan.shiftStep || { step: 'waiting' }
+  const timeline = (step.step === 'start' || step.step === 'done') && (plan.stops || []).some((stop) => stop.endedAt)
   return screen({
     kicker: plan.operator.label,
-    title: stepTitle(step),
+    title: timeline && step.step === 'start' ? 'The plan' : stepTitle(step),
     lede: step.step === 'start' && step.site?.isReturn ? 'Same site, coming back.' : '',
     back: state.me.role === 'dispatcher' ? '#/home' : '',
     body: `${whenControl()}${wizardBody(plan)}${state.me.role === 'dispatcher' ? '<button class="back" type="button" data-act="clear-acting">Switch operator</button>' : ''}`,
@@ -1798,6 +1843,12 @@ const actions = {
     } })
     if (result.status !== 200) return fail(result.payload.error)
     go('#/operator', 'Ending reading saved.')
+  },
+  'toggle-timeline'(button) {
+    const id = button.dataset.id
+    state.timelineOpen = state.timelineOpen || {}
+    state.timelineOpen[id] = button.getAttribute('aria-expanded') !== 'true'
+    draw()
   },
   'toggle-crew'(button) {
     if (button.dataset.plan) return fail(`${button.dataset.name} is already on ${button.dataset.plan}.`)

@@ -361,6 +361,39 @@ body.signed-in .menu-btn { display: inline-flex; }
   font-size: 1.05rem;
   text-align: center;
 }
+.timeline { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.timeline-stop { min-width: 0; border: 1px solid var(--line); border-radius: 12px; background: white; overflow: hidden; }
+.line-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 44px;
+  padding: 4px 4px 4px 12px;
+  border: 0;
+  background: white;
+  text-align: left;
+}
+.line-copy { flex: 1; min-width: 0; }
+.line-name, .line-when { display: block; overflow-wrap: anywhere; }
+.line-name { font-weight: 700; }
+.line-when { color: var(--muted); font-size: 0.95rem; }
+.line-mark {
+  flex: 0 0 44px;
+  width: 44px;
+  height: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 12px;
+  background: var(--paper);
+  color: var(--spruce);
+  font-size: 0.8rem;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.line-card { display: flex; flex-direction: column; gap: 8px; padding: 0 12px 12px; min-width: 0; }
+.line-card p { overflow-wrap: anywhere; }
 .tap, .card, .banner, .ok { overflow-wrap: anywhere; }
 .field { display: flex; flex-direction: column; gap: 6px; }
 .field span { font-weight: 700; }
