@@ -264,6 +264,30 @@ body.signed-in .menu-btn { display: inline-flex; }
   gap: 4px;
   text-align: left;
 }
+.site-add {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  background: white;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 8px 8px 8px 14px;
+}
+.site-copy { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.site-name { font-weight: 700; overflow-wrap: anywhere; }
+.add-site {
+  flex: 0 0 auto;
+  min-width: 72px;
+  min-height: 44px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 12px;
+  background: var(--spruce);
+  color: white;
+  font-weight: 700;
+}
+.add-site:disabled { opacity: 0.4; }
 .tap.is-on { border-color: var(--spruce); background: #e7f3ec; }
 .tap:disabled { opacity: 0.55; }
 

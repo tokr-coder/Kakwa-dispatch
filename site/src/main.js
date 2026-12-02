@@ -648,20 +648,26 @@ async function wizardView(workflow, step) {
   return screen({ title: 'Plan', back: `#/plan/${workflow}`, body: '' })
 }
 
-function pickSite(workflow, step) {
+function pickSite(workflow) {
   const sites = state.catalog.sites.filter((site) => offers(site, workflow))
   const taken = new Set((state.plan?.stops || []).filter((stop) => stop.workflow === workflow).map((stop) => stop.siteId))
   return screen({
     kicker: serviceName(workflow),
-    title: workflow === 'hauling' ? 'Which site is the snow leaving?' : 'Which site is next?',
+    title: 'Add a site',
+    lede: 'Add the next one. This list stays open.',
     back: `#/plan/${workflow}`,
     body: `<div class="stack">${sites.map((site) => {
-      const disabled = step !== 'from' && workflow !== 'hauling' && taken.has(site.id)
-      return `<button class="tap" type="button" data-act="pick-site" data-step="${step}" data-id="${site.id}" ${disabled ? 'disabled' : ''}>
-        <span class="tap-title">${esc(site.name)}</span><span class="muted">${esc(site.address)}</span>${tags(site.tags)}
-        ${disabled ? '<span class="muted">Already on this plan</span>' : ''}
-        ${site.bylawEarliest ? `<span class="muted">Not before ${esc(site.bylawEarliest)}</span>` : ''}
-      </button>`
+      const unavailable = taken.has(site.id)
+      return `<article class="site-add">
+        <div class="site-copy">
+          <p class="site-name">${esc(site.name)}</p>
+          <p class="muted">${esc(site.address)}</p>
+          ${tags(site.tags)}
+          ${unavailable ? '<p class="muted">Already on this plan</p>' : ''}
+          ${site.bylawEarliest ? `<p class="muted">Not before ${esc(site.bylawEarliest)}</p>` : ''}
+        </div>
+        <button type="button" class="add-site" data-act="add-listed-site" data-id="${esc(site.id)}" ${unavailable ? 'disabled' : ''}>Add</button>
+      </article>`
     }).join('')}</div>`,
   })
 }
@@ -1566,6 +1572,31 @@ const actions = {
     if (result.status !== 200) return fail(result.payload.error)
     state.plan = null
     go(`#/plan/${result.payload.workflow}`, 'New go logged. It was not sent to a phone.')
+  },
+  async 'add-listed-site'(button) {
+    if (button.disabled) return
+    button.disabled = true
+    const workflow = state.draft?.workflow
+    const site = siteById(button.dataset.id)
+    const body = {
+      date: state.date,
+      shift: state.shift,
+      workflow,
+      siteId: button.dataset.id,
+      team: currentTeam(workflow),
+    }
+    if (workflow === 'hauling') {
+      body.travelMinutes = state.draft.travelMinutes
+      body.loadMinutes = state.draft.loadMinutes
+      body.unloadMinutes = state.draft.unloadMinutes
+    }
+    const result = await api('/api/stops', { method: 'POST', body })
+    if (result.status !== 200) return fail(result.payload.error)
+    const top = document.scrollingElement?.scrollTop || 0
+    state.plan = null
+    state.notice = result.payload.warning || `${site?.name || 'That site'} is on the plan.`
+    await draw()
+    if (document.scrollingElement) document.scrollingElement.scrollTop = top
   },
   'pick-site'(button) {
     state.draft.siteId = button.dataset.id
