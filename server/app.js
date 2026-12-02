@@ -26,6 +26,7 @@ import {
   catalog,
   choices,
   clientCsv,
+  claimMachine,
   clock,
   copyPrevious,
   copyWorkflowFromDate,
@@ -42,6 +43,7 @@ import {
   operatorPlan,
   publicTicket,
   pullTrigger,
+  stopDay,
   removeStop,
   runLong,
   saveClient,
@@ -200,6 +202,7 @@ async function route(db, method, url, body, user, token) {
     return { body: { ok: true } }
   }
   if (method === 'POST' && path === '/api/trigger') return { body: pullTrigger(db, body.date, body.snow, body.shift) }
+  if (method === 'POST' && path === '/api/plan/stop') return { body: stopDay(db, body.date, body.shift) }
   if (method === 'PATCH' && path === '/api/settings') return { body: saveSettings(db, body) }
   if (method === 'POST' && path === '/api/operators') return { body: saveOperator(db, body) }
   const operator = path.match(/^\/api\/operators\/([^/]+)$/)
@@ -233,6 +236,9 @@ async function route(db, method, url, body, user, token) {
   }
   if (method === 'GET' && path === '/api/export/dispatcher') {
     return { csv: dispatcherCsv(db, url.searchParams.get('date') || '', url.searchParams.get('shift')), filename: 'dispatcher-export.csv' }
+  }
+  if (method === 'POST' && path === '/api/operator/machine') {
+    return { body: claimMachine(db, { ...body, operatorId: actingOperator(user, body.operatorId) }) }
   }
   if (method === 'POST' && path === '/api/clock') {
     const operatorId = actingOperator(user, body.operatorId)
@@ -288,7 +294,7 @@ function isDispatcherPath(method, path) {
   if (path.startsWith('/api/stops') && method !== 'POST') return true
   if (path.endsWith('/note')) return false
   return [
-    '/api/plan/copy', '/api/plan/copy-from', '/api/plan/clear', '/api/plan/start', '/api/plan/team', '/api/plan/crew', '/api/stops', '/api/trigger', '/api/settings', '/api/operators', '/api/machines', '/api/clients', '/api/sites', '/api/export/dispatcher',
+    '/api/plan/copy', '/api/plan/copy-from', '/api/plan/clear', '/api/plan/start', '/api/plan/stop', '/api/plan/team', '/api/plan/crew', '/api/stops', '/api/trigger', '/api/settings', '/api/operators', '/api/machines', '/api/clients', '/api/sites', '/api/export/dispatcher',
   ].some((prefix) => path === prefix || path.startsWith(`${prefix}/`)) || path.includes('/move') || path.includes('/long') || path.includes('/switch') || path.includes('/export')
 }
 

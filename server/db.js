@@ -113,6 +113,7 @@ const SCHEMA = [
   snow_inches DOUBLE,
   trigger_at VARCHAR(40),
   trigger_result VARCHAR(16),
+  stopped_at VARCHAR(40),
   PRIMARY KEY (id),
   UNIQUE KEY days_work_shift (work_date, shift)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
@@ -248,6 +249,9 @@ function migrate(db) {
     `SELECT COLUMN_NAME AS name FROM information_schema.COLUMNS
      WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'days'`,
   ).all().map((row) => row.name)
+  if (columns.length && !columns.includes('stopped_at')) {
+    db.exec('ALTER TABLE days ADD COLUMN stopped_at VARCHAR(40)')
+  }
   if (!columns.includes('shift')) {
     db.exec(`ALTER TABLE days ADD COLUMN shift VARCHAR(16) NOT NULL DEFAULT 'morning'`)
     db.exec('ALTER TABLE days DROP INDEX days_work_date')

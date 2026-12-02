@@ -41,6 +41,15 @@ export function labelTime(minutes) {
   return `${hour}:${String(minute).padStart(2, '0')} ${suffix}`
 }
 
+export function labelClock(iso) {
+  if (!iso) return ''
+  return new Intl.DateTimeFormat('en-US', {
+    timeZone: ZONE,
+    hour: 'numeric',
+    minute: '2-digit',
+  }).format(new Date(iso))
+}
+
 export function labelWhen(iso) {
   if (!iso) return ''
   return new Intl.DateTimeFormat('en-US', {

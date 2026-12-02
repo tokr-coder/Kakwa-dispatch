@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { HttpError } from './errors.js'
 import { hashPassword } from './passwords.js'
-import { addDays, formatTime, hoursBetween, labelTime, nowIso, parseTime } from './time.js'
+import { addDays, formatTime, hoursBetween, labelClock, labelTime, nowIso, parseTime } from './time.js'
 import { formatMeasure, fromDisplay, SAND_STEPS_YARDS, toDisplay, unitLabel, unitsOf } from './units.js'
 import { workflowById, workflows } from './workflows.js'
 
@@ -116,6 +116,8 @@ function publicDay(db, day, settings) {
     snow: day.snow_inches == null ? null : formatMeasure('snow', day.snow_inches, settings.units),
     triggerAt: day.trigger_at,
     triggerResult: day.trigger_result,
+    stoppedAt: day.stopped_at || '',
+    stoppedLabel: labelClock(day.stopped_at),
   }
 }
 
@@ -153,6 +155,16 @@ function teamCrewRows(db, dayId, workflow, team) {
 
 function switchesFor(db, dayId, workflow) {
   return db.prepare('SELECT * FROM crew_switches WHERE day_id = ? AND workflow = ? ORDER BY at_minute').all(dayId, workflow)
+}
+
+function assertStartingCrewFree(db, dayId, workflow, team, operatorIds) {
+  const rows = db.prepare(`SELECT team_crew.operator_id, team_crew.team_no, operators.label AS operator_label
+    FROM team_crew JOIN operators ON operators.id = team_crew.operator_id
+    WHERE team_crew.day_id = ? AND team_crew.workflow = ? AND team_crew.team_no <> ?`).all(dayId, workflow, team)
+  for (const operatorId of operatorIds) {
+    const hit = rows.find((row) => row.operator_id === operatorId)
+    if (hit) throw new HttpError(400, `${hit.operator_label} already starts on Team ${hit.team_no}. Switch Job moves them to another team.`)
+  }
 }
 
 function writeTeamCrew(db, dayId, workflow, team, seats) {
@@ -578,6 +590,7 @@ export function createStop(db, input) {
         const machineId = machines[operatorId] || null
         if (machineId) assertMachineFits(db, machineId, workflow.id)
       }
+      assertStartingCrewFree(db, day.id, workflow.id, team, operatorIds)
       writeTeamCrew(db, day.id, workflow.id, team, operatorIds.map((operatorId) => ({ operatorId, machineId: machines[operatorId] || null })))
     }
     if (!day.trigger_result) retimeFrom(db, day.id, workflow.id, sort, start, team)
@@ -901,6 +914,7 @@ export function setTeamCrew(db, date, shift, workflowId, teamNo, input) {
   db.exec('BEGIN')
   try {
     ensureTeam(db, day.id, workflow.id, team)
+    assertStartingCrewFree(db, day.id, workflow.id, team, operatorIds)
     writeTeamCrew(db, day.id, workflow.id, team, operatorIds.map((operatorId) => ({ operatorId, machineId: machines[operatorId] || null })))
     applyTeamCrew(db, day.id, workflow.id)
     const message = conflictMessage(db, day.id)
@@ -1133,6 +1147,22 @@ export function pullTrigger(db, date, snowDisplay, shift = 'morning') {
   return { result: 'go', messages: messages.map(publicMessage) }
 }
 
+export function stopDay(db, date, shift = 'morning') {
+  shift = shiftOf(shift)
+  const day = findDay(db, date, shift)
+  if (!day) throw new HttpError(400, 'That day has no plan.')
+  if (!day.trigger_result) throw new HttpError(400, 'Pull the trigger before stopping the day.')
+  if (!day.stopped_at) {
+    db.prepare('UPDATE days SET stopped_at = ? WHERE id = ?').run(nowIso(), day.id)
+    const operators = new Set()
+    for (const stop of stopsFor(db, day.id)) {
+      for (const seat of crewFor(db, stop.id)) operators.add(seat.operator_id)
+    }
+    for (const operatorId of operators) notifyOperator(db, day, operatorId, 'stop', 'Stop. The day is stopped.')
+  }
+  return getPlan(db, date, shift)
+}
+
 function notifyOperator(db, day, operatorId, kind, body) {
   const operator = db.prepare('SELECT * FROM operators WHERE id = ?').get(operatorId)
   const user = db.prepare('SELECT * FROM users WHERE operator_id = ?').get(operatorId)
@@ -1188,6 +1218,7 @@ export function clock(db, { stopId, operatorId, edge }) {
   if (!column) throw new HttpError(400, 'Unknown clock action.')
   const index = order.indexOf(column)
   if (ticket[column]) return publicTicket(db, ticket)
+  if (day.stopped_at && (column === 'clock_in' || column === 'clock_in_2')) throw new HttpError(400, 'The day is stopped.')
   if (index > 0 && !ticket[order[index - 1]]) throw new HttpError(400, 'Clock the earlier time first.')
   const stamp = nowIso()
   db.prepare(`UPDATE tickets SET ${column} = ? WHERE id = ?`).run(stamp, ticket.id)
@@ -1395,6 +1426,8 @@ export function publicTicket(db, ticket) {
     clockOut: ticket.clock_out,
     clockIn2: ticket.clock_in_2,
     clockOut2: ticket.clock_out_2,
+    clockInLabel: labelClock(ticket.clock_in),
+    clockIn2Label: labelClock(ticket.clock_in_2),
     hours,
     operators: crew.map((seat) => seat.operator_label).filter(Boolean),
     machines: crew.map((seat) => seat.machine_code).filter(Boolean),
@@ -1473,12 +1506,22 @@ export function mustStop(db, id) {
 }
 
 export function operatorPlan(db, operatorId, date, shift = 'morning') {
+  shift = shiftOf(shift)
   const plan = getPlan(db, date, shift)
-  const mine = plan.stops.filter((stop) => stop.crew.some((seat) => seat.operatorId === operatorId))
+  const day = findDay(db, date, shift)
+  const mine = plan.stops.filter((stop) => stop.crew.some((seat) => seat.operatorId === operatorId)).map((stop) => {
+    const ticket = day
+      ? db.prepare('SELECT clock_in FROM tickets WHERE day_id = ? AND site_id = ? AND workflow = ?').get(day.id, stop.siteId, stop.workflow)
+      : null
+    return { ...stop, started: Boolean(ticket?.clock_in), clockInLabel: labelClock(ticket?.clock_in) }
+  })
   const operator = db.prepare('SELECT * FROM operators WHERE id = ?').get(operatorId)
+  const machineChoices = day && day.trigger_result === 'go' && !day.stopped_at ? openMachines(db, day.id, operatorId, mine) : []
   return {
     ...plan,
     stops: mine,
+    needsMachine: machineChoices.length > 0,
+    machineChoices,
     operator: {
       id: operator.id,
       label: operator.label,
@@ -1486,6 +1529,45 @@ export function operatorPlan(db, operatorId, date, shift = 'morning') {
       phone: operator.phone,
     },
   }
+}
+
+function openMachines(db, dayId, operatorId, stops) {
+  const types = [...new Set(stops.flatMap((stop) => stop.crew
+    .filter((seat) => seat.operatorId === operatorId && !seat.machineId)
+    .map(() => MACHINE_TYPE[stop.workflow])
+    .filter(Boolean)))]
+  if (!types.length) return []
+  const taken = new Set(db.prepare(`SELECT crew.machine_id FROM crew
+    JOIN stops ON stops.id = crew.stop_id
+    WHERE stops.day_id = ? AND crew.machine_id IS NOT NULL AND crew.operator_id <> ?`).all(dayId, operatorId).map((row) => row.machine_id))
+  return types.map((type) => ({
+    type,
+    label: { loader: 'Loader', sander: 'Sander', haul_truck: 'Haul truck' }[type] || 'Machine',
+    machines: db.prepare('SELECT id, code FROM machines WHERE active = 1 AND type = ? ORDER BY code').all(type)
+      .filter((machine) => !taken.has(machine.id))
+      .map((machine) => ({ id: machine.id, code: machine.code })),
+  }))
+}
+
+export function claimMachine(db, { date, shift, operatorId, machineId }) {
+  shift = shiftOf(shift)
+  const day = findDay(db, date, shift)
+  if (!day?.trigger_result) throw new HttpError(400, 'The day has not started.')
+  if (day.stopped_at) throw new HttpError(400, 'The day is stopped.')
+  const machine = db.prepare('SELECT * FROM machines WHERE id = ? AND active = 1').get(machineId)
+  if (!machine) throw new HttpError(400, 'Pick a machine.')
+  const taken = db.prepare(`SELECT operators.label FROM crew
+    JOIN stops ON stops.id = crew.stop_id
+    JOIN operators ON operators.id = crew.operator_id
+    WHERE stops.day_id = ? AND crew.machine_id = ? AND crew.operator_id <> ?`).get(day.id, machine.id, operatorId)
+  if (taken) throw new HttpError(400, `${machine.code} is already assigned.`)
+  const seats = db.prepare(`SELECT crew.id, stops.workflow FROM crew
+    JOIN stops ON stops.id = crew.stop_id
+    WHERE stops.day_id = ? AND crew.operator_id = ? AND crew.machine_id IS NULL`).all(day.id, operatorId)
+  const matching = seats.filter((seat) => MACHINE_TYPE[seat.workflow] === machine.type)
+  if (!matching.length) throw new HttpError(400, `${machine.code} is not used for this work.`)
+  for (const seat of matching) db.prepare('UPDATE crew SET machine_id = ? WHERE id = ?').run(machine.id, seat.id)
+  return operatorPlan(db, operatorId, date, shift)
 }
 
 export function catalog(db) {
