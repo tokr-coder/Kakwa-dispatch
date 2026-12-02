@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import webpush from 'web-push'
 import { openMysql } from './mysql.js'
 import { hashPassword } from './passwords.js'
@@ -187,6 +188,27 @@ const SCHEMA = [
   created_at VARCHAR(40) NOT NULL,
   PRIMARY KEY (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+  `CREATE TABLE IF NOT EXISTS team_crew (
+  id VARCHAR(64) NOT NULL,
+  day_id VARCHAR(64) NOT NULL,
+  workflow VARCHAR(32) NOT NULL,
+  team_no INT NOT NULL,
+  operator_id VARCHAR(64) NOT NULL,
+  machine_id VARCHAR(64),
+  sort_order INT NOT NULL,
+  PRIMARY KEY (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+  `CREATE TABLE IF NOT EXISTS crew_switches (
+  id VARCHAR(64) NOT NULL,
+  day_id VARCHAR(64) NOT NULL,
+  workflow VARCHAR(32) NOT NULL,
+  operator_id VARCHAR(64) NOT NULL,
+  from_team INT NOT NULL,
+  to_team INT NOT NULL,
+  at_minute INT NOT NULL,
+  machine_id VARCHAR(64),
+  PRIMARY KEY (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
   `CREATE TABLE IF NOT EXISTS plan_teams (
   day_id VARCHAR(64) NOT NULL,
   workflow VARCHAR(32) NOT NULL,
@@ -262,6 +284,18 @@ function migrate(db) {
   ).all().map((row) => row.name)
   if (crewColumns.length && !crewColumns.includes('release_at')) {
     db.exec('ALTER TABLE crew ADD COLUMN release_at INT NULL')
+  }
+  const groups = db.prepare('SELECT day_id, workflow, team_no FROM stops GROUP BY day_id, workflow, team_no').all()
+  for (const group of groups) {
+    const saved = db.prepare('SELECT id FROM team_crew WHERE day_id = ? AND workflow = ? AND team_no = ?').get(group.day_id, group.workflow, group.team_no)
+    if (saved) continue
+    const first = db.prepare('SELECT id FROM stops WHERE day_id = ? AND workflow = ? AND team_no = ? ORDER BY sort_order, window_start LIMIT 1').get(group.day_id, group.workflow, group.team_no)
+    const seats = db.prepare('SELECT operator_id, machine_id, sort_order FROM crew WHERE stop_id = ? ORDER BY sort_order').all(first.id)
+    for (const seat of seats) {
+      db.prepare('INSERT INTO team_crew (id, day_id, workflow, team_no, operator_id, machine_id, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?)').run(
+        randomUUID(), group.day_id, group.workflow, group.team_no, seat.operator_id, seat.machine_id, seat.sort_order,
+      )
+    }
   }
   const clientColumn = db.prepare(
     `SELECT IS_NULLABLE AS nullable FROM information_schema.COLUMNS

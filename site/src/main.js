@@ -63,8 +63,9 @@ function screen({ kicker, title, lede, back, body }) {
   const heading = title || kicker || lede
     ? `<div class="screen-h">${kicker ? `<p class="kicker">${esc(kicker)}</p>` : ''}${title ? `<h1>${esc(title)}</h1>` : ''}${lede ? `<p>${esc(lede)}</p>` : ''}</div>`
     : ''
-  return `${state.error ? `<p class="banner" role="alert">${esc(state.error)}</p>` : ''}
-    ${state.notice ? `<p class="ok">${esc(state.notice)}</p>` : ''}
+  const toast = (kind, text) => `<div class="toast toast-${kind}" role="${kind === 'warn' ? 'alert' : 'status'}"><p>${esc(text)}</p><button type="button" data-act="dismiss-toast" data-kind="${kind}" aria-label="Dismiss">×</button></div>`
+  const toasts = `${state.error ? toast('warn', state.error) : ''}${state.notice ? toast('ok', state.notice) : ''}`
+  return `${toasts ? `<div class="toasts">${toasts}</div>` : ''}
     <section class="screen">
       ${back ? `<button type="button" class="back" data-go="${esc(back)}">Back</button>` : ''}
       ${heading}
@@ -255,6 +256,10 @@ function currentTeam(workflow) {
   return state.teamByWorkflow[workflow] || 1
 }
 
+function teamCrew(workflow) {
+  return state.plan?.teamCrew?.[workflow]?.[String(currentTeam(workflow))] || []
+}
+
 function teamBar(workflow, plan) {
   const teams = plan.teams?.[workflow] || [1]
   const current = currentTeam(workflow)
@@ -284,6 +289,7 @@ function previewPlacement(workflow, duration, site) {
 }
 
 async function planView(workflow) {
+  await ensureCatalog()
   const plan = await loadPlan()
   const info = plan.workflows.find((item) => item.id === workflow)
   const teams = plan.teams?.[workflow] || [1]
@@ -301,29 +307,60 @@ async function planView(workflow) {
       <div class="plan-viewport">
         <div class="plan-pane ${state.teamSlide}">
           <label class="field"><span>Starts at</span><input type="time" data-act="plan-start" data-workflow="${esc(workflow)}" value="${esc(plan.starts?.[workflow] || '')}"></label>
+          ${planning ? chooseCrew(workflow, plan) : ''}
           ${stops.length ? `<ol class="steps">${stops.map((stop, index) => card(stop, index, stops.length, plan.settings.machineAssignment, teams, planning, plan)).join('')}</ol>` : '<p class="empty">Nothing on this team yet.</p>'}
           <a class="primary" href="#/wizard/${workflow}/site">Add</a>
         </div>
       </div>
+      ${planning ? crewDialog(workflow, plan) : ''}
       ${switchDialog(plan, workflow)}
       ${teamDialog(teams)}`,
   })
 }
 
+function chooseCrew(workflow, plan) {
+  const crew = plan.teamCrew?.[workflow]?.[String(currentTeam(workflow))] || []
+  const names = crew.map((seat) => seat.operatorLabel).join(', ')
+  return `<button type="button" class="crew-pick" data-act="open-crew" data-workflow="${esc(workflow)}">Choose Crew</button>
+    <p class="muted">${names ? esc(names) : 'No crew on this team yet.'}</p>`
+}
+
+function crewDialog(workflow, plan) {
+  const catalog = state.catalog
+  if (!catalog) return ''
+  const crew = plan.teamCrew?.[workflow]?.[String(currentTeam(workflow))] || []
+  const selected = new Set(crew.map((seat) => seat.operatorId))
+  const machineType = { pushing: 'loader', sanding: 'sander', hauling: 'haul_truck' }[workflow]
+  const machines = plan.settings.machineAssignment ? catalog.machines.filter((machine) => machine.type === machineType) : []
+  return `<dialog class="copy-dialog crew-dialog">
+      <form class="stack" data-form="save-crew">
+        <p class="kicker">Choose Crew</p>
+        <p>Team ${currentTeam(workflow)}</p>
+        <div class="stack">${catalog.operators.map((person) => `<button type="button" class="tap ${selected.has(person.id) ? 'is-on' : ''}" data-act="toggle-crew" data-id="${esc(person.id)}">
+          <span class="tap-title">${esc(person.label)}</span>
+        </button>${plan.settings.machineAssignment ? `<label class="field crew-machine" data-for="${esc(person.id)}" ${selected.has(person.id) ? '' : 'hidden'}><span>${esc(person.label)}</span><select name="machine:${esc(person.id)}">
+          <option value="">No machine</option>
+          ${machines.map((machine) => `<option value="${esc(machine.id)}" ${crew.find((seat) => seat.operatorId === person.id)?.machineId === machine.id ? 'selected' : ''}>${esc(machine.code)}</option>`).join('')}
+        </select></label>` : ''}`).join('')}</div>
+        <button class="primary" type="submit">Save crew</button>
+        <button class="back" type="button" data-act="close-crew">Cancel</button>
+      </form>
+    </dialog>`
+}
+
 function switchDialog(plan, workflow) {
-  const stops = plan.stops.filter((stop) => stop.workflow === workflow)
+  const teams = plan.teams?.[workflow] || [1]
   return `<dialog class="copy-dialog switch-dialog">
       <form class="stack" data-form="schedule-switch">
-        <p class="kicker">Switch sites</p>
-        <p class="switch-who">Pick the time they leave this site.</p>
+        <p class="kicker">Switch Job</p>
+        <p class="switch-who">Pick the time they join the other team.</p>
         <label class="field"><span>Switch at</span><input name="at" type="time" required></label>
-        <label class="field"><span>Move them to</span>
-          <select name="toStopId">
-            <option value="">Free them for another site</option>
-            ${stops.map((stop) => `<option value="${esc(stop.id)}">${esc(stop.siteName)} · Team ${stop.team || 1}</option>`).join('')}
+        ${teams.length < 2 ? '<p class="muted">Add another team before switching jobs.</p>' : `<label class="field"><span>Join team</span>
+          <select name="toTeam" required>
+            ${teams.map((team) => `<option value="${team}">Team ${team}</option>`).join('')}
           </select>
-        </label>
-        <button class="primary" type="submit">Schedule the switch</button>
+        </label>`}
+        <button class="primary" type="submit" ${teams.length < 2 ? 'disabled' : ''}>Schedule the switch</button>
         <button class="back" type="button" data-act="close-switch">Cancel</button>
       </form>
     </dialog>`
@@ -341,14 +378,14 @@ function teamDialog(teams) {
 
 function teamButton(stop, teams) {
   const others = (teams || []).filter((team) => team !== (stop.team || 1))
-  if (!others.length) return '<button type="button" disabled>Team</button>'
-  if (others.length === 1) return `<button type="button" data-act="move-team" data-id="${stop.id}" data-team="${others[0]}">Team</button>`
-  return `<button type="button" data-act="open-move-team" data-id="${stop.id}" data-team="${stop.team || 1}">Team</button>`
+  if (!others.length) return '<button type="button" disabled aria-label="Change team">↔</button>'
+  if (others.length === 1) return `<button type="button" aria-label="Change team" data-act="move-team" data-id="${stop.id}" data-team="${others[0]}">↔</button>`
+  return `<button type="button" aria-label="Change team" data-act="open-move-team" data-id="${stop.id}" data-team="${stop.team || 1}">↔</button>`
 }
 
 function crewList(crew, assigning, stop, planning) {
   return `<ul class="crew">${crew.map((seat) => `<li>
-    <div class="crew-line"><strong>${esc(seat.operatorLabel)}</strong>${planning && stop ? `<button type="button" class="crew-switch" data-act="open-operator-switch" data-stop="${esc(stop.id)}" data-operator="${esc(seat.operatorId)}" data-name="${esc(seat.operatorLabel)}" data-at="${esc(seat.releaseAt || '')}">${seat.releaseLabel ? `Switch at ${esc(seat.releaseLabel)}` : 'Switch'}</button>` : ''}</div>
+    <div class="crew-line"><strong>${esc(seat.operatorLabel)}</strong>${planning && stop ? `<button type="button" class="crew-switch" data-act="open-operator-switch" data-stop="${esc(stop.id)}" data-operator="${esc(seat.operatorId)}" data-name="${esc(seat.operatorLabel)}" data-team="${stop.team || 1}" data-at="${esc(seat.releaseAt || '')}">${seat.releaseLabel ? `Switch Job at ${esc(seat.releaseLabel)}` : 'Switch Job'}</button>` : ''}</div>
     ${assigning ? `<span>${esc(seat.machineCode || 'No machine')}</span>` : ''}
   </li>`).join('')}</ul>`
 }
@@ -357,18 +394,18 @@ function card(stop, index, total, assigning, teams, planning) {
   const title = stop.siteName
   return `<li class="card">
     <p class="kicker">${esc(stop.status)}</p>
-    <h2>${esc(title)}</h2>
+    <h2><a href="#/stop/${stop.id}">${esc(title)}</a></h2>
     <p class="muted">Start ${esc(stop.windowStart)} · End ${esc(stop.windowEnd)}${stop.releaseLabel ? ` · leave ${esc(stop.releaseLabel)}` : ''}</p>
+    ${stop.bylawWarning ? `<p class="banner">${esc(stop.bylawWarning)}</p>` : ''}
     ${tags(stop.tags)}
     ${stop.holdReason ? `<p class="banner">${esc(stop.holdReason)}</p>` : ''}
     ${stop.driverNote ? `<p>${esc(stop.driverNote)}</p>` : ''}
     ${crewList(stop.crew, assigning, stop, planning)}
-    <div class="arrows">
-      <button type="button" data-act="move-stop" data-id="${stop.id}" data-direction="-1" ${index === 0 ? 'disabled' : ''}>Up</button>
-      <button type="button" data-act="move-stop" data-id="${stop.id}" data-direction="1" ${index === total - 1 ? 'disabled' : ''}>Down</button>
+    <div class="card-moves"><div class="arrows">
+      <button type="button" aria-label="Move up" data-act="move-stop" data-id="${stop.id}" data-direction="-1" ${index === 0 ? 'disabled' : ''}>↑</button>
+      <button type="button" aria-label="Move down" data-act="move-stop" data-id="${stop.id}" data-direction="1" ${index === total - 1 ? 'disabled' : ''}>↓</button>
       ${planning ? teamButton(stop, teams) : ''}
-    </div>
-    <a class="back" href="#/stop/${stop.id}">Open</a>
+    </div></div>
   </li>`
 }
 
@@ -416,21 +453,15 @@ async function planningStop(stop, plan) {
     for (const seat of stop.crew) state.form[`machine:${seat.operatorId}`] = seat.machineId || ''
   }
   const form = state.form
-  const choices = await api(shiftQuery(`/api/choices?date=${state.date}&workflow=${stop.workflow}&start=${stop.windowStart}&end=${stop.windowEnd}&release=${form.planRelease || ''}&ignore=${stop.id}`))
-  const people = choices.status === 200 ? choices.payload.operators : []
-  const machines = choices.status === 200 ? choices.payload.machines.filter((machine) => machine.state !== 'unneeded') : []
   const siblings = plan.stops.filter((item) => item.workflow === stop.workflow && (item.team || 1) === (stop.team || 1))
   const index = siblings.findIndex((item) => item.id === stop.id)
   const teams = plan.teams?.[stop.workflow] || [1]
-  const ids = form.operatorIds || []
   return screen({
     kicker: 'Planning',
     title: stop.siteName,
     lede: 'The day has not started. You are editing the plan.',
     back: `#/plan/${stop.workflow}`,
     body: `<p class="mode mode-plan">Planning</p>
-      ${choices.status !== 200 ? `<p class="banner">${esc(choices.payload.error)}</p>` : ''}
-      ${pairingText(ids) ? `<p class="banner">${esc(pairingText(ids))}</p>` : ''}
       <form class="stack" data-form="save-plan-stop">
         <input type="hidden" name="stopId" value="${stop.id}">
         <input type="hidden" name="siteId" value="${stop.siteId}">
@@ -441,25 +472,11 @@ async function planningStop(stop, plan) {
         ${stop.workflow === 'hauling' ? `<label class="field"><span>Load buffer, minutes</span><input name="loadMinutes" type="number" min="0" required value="${esc(form.loadMinutes)}"></label>
           <label class="field"><span>Travel, minutes</span><input name="travelMinutes" type="number" min="0" required value="${esc(form.travelMinutes)}"></label>
           <label class="field"><span>Unload buffer, minutes</span><input name="unloadMinutes" type="number" min="0" required value="${esc(form.unloadMinutes)}"></label>` : stop.workflow === 'pushing' ? `<label class="field"><span>Leave for the next site at</span><input name="planRelease" type="time" value="${esc(form.planRelease)}"></label>` : ''}
-        <p class="kicker">Crew</p>
-        <div class="stack">${people.map((person) => `<button type="button" class="tap ${ids.includes(person.id) ? 'is-on' : ''}" data-act="toggle-plan-operator" data-id="${person.id}" ${person.state === 'taken' ? 'disabled' : ''}>
-          <span class="tap-title">${esc(person.label)}</span>
-          <span class="muted">${esc(person.experience)}</span>
-          ${person.state === 'taken' ? `<span class="muted">On ${esc(person.where)} in this window</span>` : ''}
-        </button>`).join('')}</div>
-        ${catalog.settings.machineAssignment ? ids.map((operatorId) => {
-          const person = catalog.operators.find((item) => item.id === operatorId)
-          return `<label class="field"><span>${esc(person?.label || 'Machine')}</span><select name="machine:${operatorId}">
-            <option value="">No machine</option>
-            ${machines.map((machine) => `<option value="${machine.id}" ${form[`machine:${operatorId}`] === machine.id ? 'selected' : ''}>${esc(machine.code)}</option>`).join('')}
-          </select></label>`
-        }).join('') : ''}
-        <p class="kicker">Order</p>
-        <div class="arrows">
-          <button type="button" data-act="move-stop" data-id="${stop.id}" data-direction="-1" ${index <= 0 ? 'disabled' : ''}>Up</button>
-          <button type="button" data-act="move-stop" data-id="${stop.id}" data-direction="1" ${index === siblings.length - 1 ? 'disabled' : ''}>Down</button>
+        <div class="card-moves"><div class="arrows">
+          <button type="button" aria-label="Move up" data-act="move-stop" data-id="${stop.id}" data-direction="-1" ${index <= 0 ? 'disabled' : ''}>↑</button>
+          <button type="button" aria-label="Move down" data-act="move-stop" data-id="${stop.id}" data-direction="1" ${index === siblings.length - 1 ? 'disabled' : ''}>↓</button>
           ${teamButton(stop, teams)}
-        </div>
+        </div></div>
         ${teamDialog(teams)}
         <label class="field"><span>Crew note</span><textarea name="note">${esc(form.note)}</textarea></label>
         <p class="kicker">Site</p>
@@ -517,6 +534,11 @@ async function wizardView(workflow, step) {
     go('#/wizard/hauling/site')
     return ''
   }
+  if ((step === 'operators' || step === 'machine') && teamCrew(workflow).length) {
+    state.draft.operatorIds = []
+    go(`#/wizard/${workflow}/confirm`)
+    return ''
+  }
   if (step === 'site') return pickSite(workflow, step)
   if (step === 'window') return windowStep()
   if (step === 'times') return haulTimes()
@@ -555,7 +577,7 @@ function windowStep() {
       <label class="field"><span>Start</span><input name="windowStart" type="time" required value="${esc(state.draft.windowStart || site?.windowStart || '05:00')}"></label>
       <label class="field"><span>End</span><input name="windowEnd" type="time" required value="${esc(state.draft.windowEnd || site?.windowEnd || '07:00')}"></label>
       ${state.draft.workflow === 'pushing' ? `<label class="field"><span>Leave for the next site at</span><input name="releaseAt" type="time" value="${esc(state.draft.releaseAt || '')}"></label><p class="muted">Optional. The crew can leave before the site is finished.</p>` : ''}
-      <button class="primary" type="submit">Choose operators</button>
+      <button class="primary" type="submit">${teamCrew(state.draft.workflow).length ? 'Continue' : 'Choose operators'}</button>
     </form>`,
   })
 }
@@ -575,7 +597,7 @@ function haulTimes() {
       <label class="field"><span>Load buffer, minutes</span><input name="loadMinutes" type="number" min="0" required data-haul="1" value="${esc(draft.loadMinutes)}"></label>
       <label class="field"><span>Travel, minutes</span><input name="travelMinutes" type="number" min="0" required data-haul="1" value="${esc(draft.travelMinutes)}"></label>
       <label class="field"><span>Unload buffer, minutes</span><input name="unloadMinutes" type="number" min="0" required data-haul="1" value="${esc(draft.unloadMinutes)}"></label>
-      <button class="primary" type="submit">Choose operators</button>
+      <button class="primary" type="submit">${teamCrew('hauling').length ? 'Continue' : 'Choose operators'}</button>
     </form>`,
   })
 }
@@ -635,20 +657,37 @@ function machineStep(workflow) {
   })
 }
 
+function confirmCrew(workflow) {
+  const crew = teamCrew(workflow)
+  if (crew.length) {
+    return crew.map((seat) => {
+      const machine = state.catalog.machines.find((item) => item.id === seat.machineId)
+      return `${seat.operatorLabel}${machine ? ` · ${machine.code}` : ''}`
+    }).join(', ')
+  }
+  return state.draft.operatorIds.map((id) => {
+    const person = state.catalog.operators.find((item) => item.id === id)
+    const machine = state.catalog.machines.find((item) => item.id === state.draft.machines[id])
+    return `${person?.label || 'Operator'}${machine ? ` · ${machine.code}` : ''}`
+  }).join(', ')
+}
+
+function confirmBack(workflow) {
+  if (teamCrew(workflow).length) return workflow === 'hauling' ? '#/wizard/hauling/times' : `#/wizard/${workflow}/site`
+  return `#/wizard/${workflow}/${state.catalog.settings.machineAssignment ? 'machine' : 'operators'}`
+}
+
 function confirmStep(workflow) {
   const draft = state.draft
   const site = siteById(draft.siteId)
-  const people = draft.operatorIds.map((id) => {
-    const person = state.catalog.operators.find((item) => item.id === id)
-    const machine = state.catalog.machines.find((item) => item.id === draft.machines[id])
-    return `${person?.label || 'Operator'}${machine ? ` · ${machine.code}` : ''}`
-  }).join(', ')
+  const ids = teamCrew(workflow).length ? teamCrew(workflow).map((seat) => seat.operatorId) : draft.operatorIds
+  const people = confirmCrew(workflow)
   return screen({
     kicker: 'Confirm',
     title: site?.name || 'Confirm',
     lede: `${draft.windowStart}–${draft.windowEnd}`,
-    back: `#/wizard/${workflow}/${state.catalog.settings.machineAssignment ? 'machine' : 'operators'}`,
-    body: `<div class="card"><p>${esc(people)}</p>${draft.releaseAt ? `<p>Leave at ${esc(draft.releaseAt)}</p>` : ''}${pairingText(draft.operatorIds) ? `<p class="banner">${esc(pairingText(draft.operatorIds))}</p>` : ''}</div>
+    back: confirmBack(workflow),
+    body: `<div class="card"><p>${esc(people || 'Choose a crew for this team.')}</p>${draft.releaseAt ? `<p>Leave at ${esc(draft.releaseAt)}</p>` : ''}${pairingText(ids) ? `<p class="banner">${esc(pairingText(ids))}</p>` : ''}</div>
       <button class="primary" type="button" data-act="save-stop">Add to the plan</button>`,
   })
 }
@@ -901,7 +940,7 @@ function serviceSelect(name, label, value) {
 
 function siteDetailFields(form, units, names) {
   const areaUnit = units === 'metric' ? 'm²' : 'sq ft'
-  const sandUnit = units === 'metric' ? 'm³' : 'sq.yard'
+  const sandUnit = units === 'metric' ? 'm³' : 'yards'
   const showSand = form.sandTag === 'automatic' || form.sandTag === 'on_call'
   return `<label class="field"><span>Name</span><input name="name" required value="${esc(form.name || '')}"></label>
     <label class="field"><span>Address</span><input name="address" value="${esc(form.address || '')}"></label>
@@ -1261,10 +1300,12 @@ const actions = {
     if (who) who.textContent = `${button.dataset.name} leaves this site at the switch time and can take another.`
     const input = dialog.querySelector('[name="at"]')
     if (input) input.value = button.dataset.at || ''
-    const select = dialog.querySelector('[name="toStopId"]')
+    const select = dialog.querySelector('[name="toTeam"]')
     if (select) {
-      for (const option of select.options) option.hidden = option.value === button.dataset.stop
-      select.value = ''
+      const current = button.dataset.team
+      for (const option of select.options) option.hidden = option.value === current
+      const next = [...select.options].find((option) => !option.hidden)
+      if (next) select.value = next.value
     }
     dialog.showModal()
   },
@@ -1275,7 +1316,7 @@ const actions = {
     const seat = state.switchSeat
     if (!seat) return
     const result = await api(`/api/stops/${seat.stopId}/release`, { method: 'POST', body: {
-      operatorId: seat.operatorId, at: data.at, toStopId: data.toStopId || '',
+      operatorId: seat.operatorId, at: data.at, toTeam: Number(data.toTeam),
     } })
     if (result.status !== 200) return fail(result.payload.error)
     document.querySelector('.switch-dialog')?.close()
@@ -1346,7 +1387,7 @@ const actions = {
     state.draft.windowStart = placed.start
     state.draft.windowEnd = placed.end
     state.draft.releaseAt = ''
-    go(`#/wizard/${state.draft.workflow}/operators`)
+    go(`#/wizard/${state.draft.workflow}/${teamCrew(state.draft.workflow).length ? 'confirm' : 'operators'}`)
   },
   window(data) {
     const changed = data.windowStart !== state.draft.windowStart || data.windowEnd !== state.draft.windowEnd || (data.releaseAt || '') !== (state.draft.releaseAt || '')
@@ -1356,7 +1397,7 @@ const actions = {
       state.draft.machines = {}
       state.draft.machineCursor = 0
     }
-    go(`#/wizard/${state.draft.workflow}/operators`)
+    go(`#/wizard/${state.draft.workflow}/${teamCrew(state.draft.workflow).length ? 'confirm' : 'operators'}`)
   },
   'haul-times'(data) {
     state.draft.loadMinutes = data.loadMinutes
@@ -1369,7 +1410,7 @@ const actions = {
       state.draft.windowStart = placed.start
       state.draft.windowEnd = placed.end
     }
-    go('#/wizard/hauling/operators')
+    go(`#/wizard/hauling/${teamCrew('hauling').length ? 'confirm' : 'operators'}`)
   },
   async 'plan-start'(input) {
     const result = await api('/api/plan/start', { method: 'POST', body: { date: state.date, shift: state.shift, workflow: input.dataset.workflow, start: input.value } })
@@ -1524,8 +1565,6 @@ const actions = {
       },
     })
     if (siteResult.status !== 200) return fail(siteResult.payload.error)
-    const machines = {}
-    for (const operatorId of state.form.operatorIds || []) machines[operatorId] = data[`machine:${operatorId}`] || null
     const stopResult = await api(`/api/stops/${data.stopId}`, {
       method: 'PATCH',
       body: {
@@ -1535,8 +1574,6 @@ const actions = {
         travelMinutes: Number(data.travelMinutes),
         loadMinutes: Number(data.loadMinutes),
         unloadMinutes: Number(data.unloadMinutes),
-        operatorIds: state.form.operatorIds,
-        machines,
       },
     })
     if (stopResult.status !== 200) return fail(stopResult.payload.error)
@@ -1545,6 +1582,35 @@ const actions = {
     state.plan = null
     state.editorKey = ''
     go(`#/plan/${data.workflow}`, stopResult.payload.warning || 'Plan stop saved.')
+  },
+  'open-crew'() {
+    document.querySelector('.crew-dialog')?.showModal()
+  },
+  'close-crew'() {
+    document.querySelector('.crew-dialog')?.close()
+  },
+  'toggle-crew'(button) {
+    button.classList.toggle('is-on')
+    const field = document.querySelector(`.crew-machine[data-for="${button.dataset.id}"]`)
+    if (field) field.hidden = !button.classList.contains('is-on')
+  },
+  async 'save-crew'(data) {
+    const workflow = document.querySelector('[data-act="open-crew"]')?.dataset.workflow
+    const operatorIds = [...document.querySelectorAll('.crew-dialog [data-act="toggle-crew"].is-on')].map((button) => button.dataset.id)
+    const machines = {}
+    for (const operatorId of operatorIds) machines[operatorId] = data[`machine:${operatorId}`] || null
+    const result = await api('/api/plan/crew', { method: 'POST', body: {
+      date: state.date, shift: state.shift, workflow, team: currentTeam(workflow), operatorIds, machines,
+    } })
+    if (result.status !== 200) return fail(result.payload.error)
+    document.querySelector('.crew-dialog')?.close()
+    state.plan = result.payload
+    draw()
+  },
+  'dismiss-toast'(button) {
+    if (button.dataset.kind === 'warn') state.error = ''
+    else state.notice = ''
+    draw()
   },
   'toggle-plan-operator'(button) {
     captureForm()
