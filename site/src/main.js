@@ -324,7 +324,7 @@ async function planView(workflow) {
   if (!teams.includes(currentTeam(workflow))) state.teamByWorkflow[workflow] = teams[0]
   const team = currentTeam(workflow)
   const stops = plan.stops.filter((stop) => stop.workflow === workflow && (stop.team || 1) === team)
-  const planning = !plan.day?.triggerResult
+  const begun = (plan.stops || []).some((stop) => stop.workflow === workflow && stop.startedAt)
   return screen({
     kicker: info.label,
     title: planName(),
@@ -335,13 +335,13 @@ async function planView(workflow) {
       ${teamBar(workflow, plan)}
       <div class="plan-viewport">
         <div class="plan-pane ${state.teamSlide}">
-          <label class="field"><span>Starts at</span><input type="time" data-act="plan-start" data-workflow="${esc(workflow)}" value="${esc(plan.starts?.[workflow] || '')}"></label>
-          ${planning ? chooseCrew(workflow, plan) : ''}
-          ${stops.length ? `<ol class="steps">${stops.map((stop, index) => card(stop, index, stops.length, plan.settings.machineAssignment, teams, planning, plan)).join('')}</ol>` : '<p class="empty">Nothing on this team yet.</p>'}
+          <label class="field"><span>Starts at</span><input type="time" data-act="plan-start" data-workflow="${esc(workflow)}" value="${esc(plan.starts?.[workflow] || '')}" ${begun ? 'disabled' : ''}></label>
+          ${chooseCrew(workflow, plan)}
+          ${stops.length ? `<ol class="steps">${stops.map((stop, index) => card(stop, index, stops, plan.settings.machineAssignment, teams)).join('')}</ol>` : '<p class="empty">Nothing on this team yet.</p>'}
           <a class="primary" href="#/wizard/${workflow}/site">Add</a>
         </div>
       </div>
-      ${planning ? crewDialog(workflow, plan) : ''}
+      ${crewDialog(workflow, plan)}
       ${switchDialog(plan, workflow)}
       ${teamDialog(teams)}`,
   })
@@ -395,7 +395,8 @@ function switchDialog(plan, workflow) {
           </select>
         </label>`}
         <button class="primary" type="submit" ${teams.length < 2 ? 'disabled' : ''}>Schedule the switch</button>
-        <button class="back" type="button" data-act="close-switch">Cancel</button>
+        <button class="back" type="button" data-act="cancel-switch" hidden>Cancel the switch</button>
+        <button class="back" type="button" data-act="close-switch">Close</button>
       </form>
     </dialog>`
 }
@@ -417,9 +418,9 @@ function teamButton(stop, teams) {
   return `<button type="button" aria-label="Change team" data-act="open-move-team" data-id="${stop.id}" data-team="${stop.team || 1}">↔</button>`
 }
 
-function crewList(crew, assigning, stop, planning) {
+function crewList(crew, assigning, stop, canSwitch) {
   return `<ul class="crew">${crew.map((seat) => `<li>
-    <div class="crew-line"><strong>${esc(seat.operatorLabel)}</strong>${planning && stop ? `<button type="button" class="crew-switch" data-act="open-operator-switch" data-stop="${esc(stop.id)}" data-operator="${esc(seat.operatorId)}" data-name="${esc(seat.operatorLabel)}" data-team="${stop.team || 1}" data-at="${esc(seat.releaseAt || '')}">${seat.releaseLabel ? `Switch Job at ${esc(seat.releaseLabel)}` : 'Switch Job'}</button>` : ''}</div>
+    <div class="crew-line"><strong>${esc(seat.operatorLabel)}</strong>${canSwitch && stop && !seat.hideSwitch ? `<button type="button" class="crew-switch" data-act="open-operator-switch" data-stop="${esc(stop.id)}" data-operator="${esc(seat.operatorId)}" data-name="${esc(seat.operatorLabel)}" data-team="${stop.team || 1}" data-at="${esc(seat.releaseAt || stop.windowEnd || '')}" data-to="${esc(seat.switchTo || '')}" data-switch="${esc(seat.switchId || '')}">${seat.releaseLabel ? `Switch Job at ${esc(seat.releaseLabel)}` : 'Switch Job'}</button>` : ''}</div>
     ${assigning ? `<span>${esc(seat.machineCode || 'No machine')}</span>` : ''}
   </li>`).join('')}</ul>`
 }
@@ -430,8 +431,11 @@ function returnControl(stop) {
   return `<button type="button" class="tap" data-act="schedule-return" data-id="${esc(stop.id)}" data-workflow="${esc(stop.workflow)}"><span class="tap-title">Put it back later</span><span class="muted">Same site, marked as a return.</span></button>`
 }
 
-function card(stop, index, total, assigning, teams, planning) {
+function card(stop, index, stops, assigning, teams) {
   const title = stop.siteName
+  const locked = Boolean(stop.startedAt)
+  const prevLocked = index > 0 && Boolean(stops[index - 1].startedAt)
+  const nextLocked = index < stops.length - 1 && Boolean(stops[index + 1].startedAt)
   const kicker = stop.isReturn ? 'Return' : stop.status === 'partial' ? 'Partly done' : stop.status
   return `<li class="card">
     <p class="kicker">${esc(kicker)}</p>
@@ -442,11 +446,11 @@ function card(stop, index, total, assigning, teams, planning) {
     ${tags(stop.tags)}
     ${stop.holdReason ? `<p class="banner">${esc(stop.holdReason)}</p>` : ''}
     ${stop.driverNote ? `<p>${esc(stop.driverNote)}</p>` : ''}
-    ${crewList(stop.crew, assigning, stop, planning)}
+    ${crewList(stop.crew, assigning, stop, !locked)}
     <div class="card-moves"><div class="arrows">
-      <button type="button" aria-label="Move up" data-act="move-stop" data-id="${stop.id}" data-direction="-1" ${index === 0 ? 'disabled' : ''}>↑</button>
-      <button type="button" aria-label="Move down" data-act="move-stop" data-id="${stop.id}" data-direction="1" ${index === total - 1 ? 'disabled' : ''}>↓</button>
-      ${planning ? teamButton(stop, teams) : ''}
+      <button type="button" aria-label="Move up" data-act="move-stop" data-id="${stop.id}" data-direction="-1" ${locked || prevLocked || index === 0 ? 'disabled' : ''}>↑</button>
+      <button type="button" aria-label="Move down" data-act="move-stop" data-id="${stop.id}" data-direction="1" ${locked || nextLocked || index === stops.length - 1 ? 'disabled' : ''}>↓</button>
+      ${locked ? '' : teamButton(stop, teams)}
     </div></div>
   </li>`
 }
@@ -455,7 +459,7 @@ async function stopDetail(id) {
   const plan = await loadPlan()
   const stop = plan.stops.find((item) => item.id === id)
   if (!stop) return screen({ title: 'Missing stop', back: '#/home', body: '' })
-  if (plan.day?.triggerResult) return operatingStop(stop)
+  if (stop.startedAt) return operatingStop(stop)
   return planningStop(stop, plan)
 }
 
@@ -498,10 +502,12 @@ async function planningStop(stop, plan) {
   const siblings = plan.stops.filter((item) => item.workflow === stop.workflow && (item.team || 1) === (stop.team || 1))
   const index = siblings.findIndex((item) => item.id === stop.id)
   const teams = plan.teams?.[stop.workflow] || [1]
+  const prevLocked = index > 0 && siblings[index - 1].startedAt
+  const nextLocked = index >= 0 && index < siblings.length - 1 && siblings[index + 1].startedAt
   return screen({
     kicker: 'Planning',
     title: stop.siteName,
-    lede: 'The day has not started. You are editing the plan.',
+    lede: plan.day?.triggerResult ? 'Work has not begun. You can still change this site.' : 'The day has not started. You are editing the plan.',
     back: `#/plan/${stop.workflow}`,
     body: `<p class="mode mode-plan">Planning</p>
       <form class="stack" data-form="save-plan-stop">
@@ -516,8 +522,8 @@ async function planningStop(stop, plan) {
           <label class="field"><span>Travel, minutes</span><input name="travelMinutes" type="number" min="0" required value="${esc(form.travelMinutes)}"></label>
           <label class="field"><span>Unload buffer, minutes</span><input name="unloadMinutes" type="number" min="0" required value="${esc(form.unloadMinutes)}"></label>` : stop.workflow === 'pushing' ? `<label class="field"><span>Leave for the next site at</span><input name="planRelease" type="time" value="${esc(form.planRelease)}"></label>` : ''}
         <div class="card-moves"><div class="arrows">
-          <button type="button" aria-label="Move up" data-act="move-stop" data-id="${stop.id}" data-direction="-1" ${index <= 0 ? 'disabled' : ''}>↑</button>
-          <button type="button" aria-label="Move down" data-act="move-stop" data-id="${stop.id}" data-direction="1" ${index === siblings.length - 1 ? 'disabled' : ''}>↓</button>
+          <button type="button" aria-label="Move up" data-act="move-stop" data-id="${stop.id}" data-direction="-1" ${index <= 0 || prevLocked ? 'disabled' : ''}>↑</button>
+          <button type="button" aria-label="Move down" data-act="move-stop" data-id="${stop.id}" data-direction="1" ${index === siblings.length - 1 || nextLocked ? 'disabled' : ''}>↓</button>
           ${teamButton(stop, teams)}
         </div></div>
         ${teamDialog(teams)}
@@ -830,7 +836,14 @@ async function unitsScreen() {
         <p class="muted">Send operators a notification when it's time to move to the next site.</p>
         ${choice('units', [['imperial', 'Imperial'], ['metric', 'Metric']])}
         <button class="primary" type="submit">Save settings</button>
-      </form>`,
+      </form>
+      <button class="tap" type="button" data-act="open-clear-plans"><span class="tap-title">Clear all plans</span><span class="muted">Removes every plan, stop, and go. Sites, operators, machines, and accounts stay.</span></button>
+      <dialog class="copy-dialog clear-plans-dialog"><div class="stack">
+        <p class="kicker">Clear all plans</p>
+        <p>This removes every plan, every stop, and every go. Sites, operators, machines, and accounts stay.</p>
+        <button class="primary" type="button" data-act="clear-plans">Clear all plans</button>
+        <button class="back" type="button" data-act="close-clear-plans">Cancel</button>
+      </div></dialog>`,
   })
 }
 
@@ -1351,24 +1364,37 @@ const actions = {
     document.querySelector('.team-dialog')?.close()
   },
   'open-operator-switch'(button) {
-    state.switchSeat = { stopId: button.dataset.stop, operatorId: button.dataset.operator }
+    state.switchSeat = { stopId: button.dataset.stop, operatorId: button.dataset.operator, switchId: button.dataset.switch || '' }
     const dialog = document.querySelector('.switch-dialog')
     if (!dialog) return
     const who = dialog.querySelector('.switch-who')
-    if (who) who.textContent = `${button.dataset.name} leaves this site at the switch time and can take another.`
+    if (who) who.textContent = `${button.dataset.name} leaves at the switch time. It starts as the end of this site.`
     const input = dialog.querySelector('[name="at"]')
     if (input) input.value = button.dataset.at || ''
     const select = dialog.querySelector('[name="toTeam"]')
     if (select) {
       const current = button.dataset.team
       for (const option of select.options) option.hidden = option.value === current
-      const next = [...select.options].find((option) => !option.hidden)
+      const chosen = [...select.options].find((option) => option.value === button.dataset.to && !option.hidden)
+      const next = chosen || [...select.options].find((option) => !option.hidden)
       if (next) select.value = next.value
     }
+    const cancel = dialog.querySelector('[data-act="cancel-switch"]')
+    if (cancel) cancel.hidden = !button.dataset.switch
     dialog.showModal()
   },
   'close-switch'() {
     document.querySelector('.switch-dialog')?.close()
+  },
+  async 'cancel-switch'() {
+    const seat = state.switchSeat
+    if (!seat) return
+    const result = await api(`/api/stops/${seat.stopId}/release`, { method: 'POST', body: { operatorId: seat.operatorId, cancel: true } })
+    if (result.status !== 200) return fail(result.payload.error)
+    document.querySelector('.switch-dialog')?.close()
+    state.plan = result.payload
+    state.switchSeat = null
+    draw()
   },
   async 'schedule-switch'(data) {
     const seat = state.switchSeat
@@ -1381,6 +1407,19 @@ const actions = {
     state.plan = result.payload
     state.switchSeat = null
     draw()
+  },
+  'open-clear-plans'() {
+    document.querySelector('.clear-plans-dialog')?.showModal()
+  },
+  'close-clear-plans'() {
+    document.querySelector('.clear-plans-dialog')?.close()
+  },
+  async 'clear-plans'() {
+    const result = await api('/api/plan/clear-all', { method: 'POST', body: {} })
+    if (result.status !== 200) return fail(result.payload.error)
+    document.querySelector('.clear-plans-dialog')?.close()
+    state.plan = null
+    go('#/home', 'All plans are cleared.')
   },
   'toggle-assignment'() {
     captureForm()
