@@ -745,11 +745,13 @@ async function trigger() {
   return screen({
     kicker: 'Go / no-go',
     title: 'Pull the trigger',
-    lede: `${shiftLabel()} · ${planName()}. Threshold is ${plan.settings.snowThreshold} ${plan.settings.snowUnit}. This starts only that shift.`,
+    lede: `${shiftLabel()} · ${planName()}. You decide go or no-go. This starts only that shift.`,
     back: '#/home',
-    body: `<form class="stack" data-form="trigger">
-        <label class="field"><span>Snow fallen (${esc(plan.settings.snowUnit)})</span><input name="snow" type="number" min="0" step="0.1" required></label>
-        <button class="primary" type="submit">Pull the trigger — it's a go</button>
+    body: `<form class="stack">
+        <label class="field"><span>Snow fallen (${esc(plan.settings.snowUnit)})</span><input name="snow" type="number" min="0" step="0.1"></label>
+        <p class="muted">Optional. Kept as a record. It does not decide the shift.</p>
+        <button class="primary" type="button" data-act="decide-shift" data-decision="go">It's a go</button>
+        <button class="tap" type="button" data-act="decide-shift" data-decision="no_go"><span class="tap-title">No-go</span></button>
       </form>
       ${(state.triggerResult?.messages || []).map((message) => `<article class="card"><p class="kicker">${esc(message.channel)} · not delivered</p><p>${esc(message.body)}</p></article>`).join('')}`,
   })
@@ -808,7 +810,6 @@ async function unitsScreen() {
     state.form = {
       units: settings.units,
       machineAssignment: settings.machineAssignment ? '1' : '0',
-      snowThreshold: settings.snowThreshold,
       jobEdgeNotify: settings.jobEdgeNotify === 'notify' ? 'notify' : 'silent',
     }
   }
@@ -828,7 +829,6 @@ async function unitsScreen() {
         </label>
         <p class="muted">Send operators a notification when it's time to move to the next site.</p>
         ${choice('units', [['imperial', 'Imperial'], ['metric', 'Metric']])}
-        <label class="field"><span>Snow threshold (${esc(settings.snowUnit)})</span><input name="snowThreshold" type="number" min="0" step="0.1" value="${esc(state.form.snowThreshold)}"></label>
         <button class="primary" type="submit">Save settings</button>
       </form>`,
   })
@@ -1527,12 +1527,16 @@ const actions = {
     state.plan = null
     go(`#/plan/${draft.workflow}`, result.payload.warning || 'Added to the plan.')
   },
-  async trigger(data) {
-    const result = await api('/api/trigger', { method: 'POST', body: { date: state.date, shift: state.shift, snow: Number(data.snow) } })
+  async 'decide-shift'(button) {
+    const input = document.querySelector('form [name="snow"]')
+    const snow = input && input.value !== '' ? Number(input.value) : null
+    const result = await api('/api/trigger', { method: 'POST', body: {
+      date: state.date, shift: state.shift, decision: button.dataset.decision, snow,
+    } })
     if (result.status !== 200) return fail(result.payload.error)
     state.triggerResult = result.payload
     state.plan = null
-    state.notice = result.payload.result === 'go' ? 'Go logged. Nothing was sent to a phone.' : 'No-go. Hold messages were logged, not sent.'
+    state.notice = result.payload.result === 'go' ? 'Go logged. Nothing was sent to a phone.' : 'No-go. The shift is held. Nothing was sent to a phone.'
     draw()
   },
   async download(button) {
@@ -1555,7 +1559,6 @@ const actions = {
     const result = await api('/api/settings', { method: 'PATCH', body: {
       units: state.form.units,
       machineAssignment: state.form.machineAssignment === '1',
-      snowThreshold: Number(data.snowThreshold),
       jobEdgeNotify: data.jobEdgeNotify === 'notify' ? 'notify' : 'silent',
     } })
     if (result.status !== 200) return fail(result.payload.error)

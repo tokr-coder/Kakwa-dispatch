@@ -15,7 +15,6 @@ export function getSettings(db) {
   return {
     units,
     machineAssignment: raw.machine_assignment === '1',
-    snowThreshold: toDisplay('snow', Number(raw.snow_threshold_inches || 2), units),
     snowUnit: unitLabel('snow', units),
     vapidPublic: raw.vapid_public || '',
     jobEdgeNotify: raw.job_edge_notify === 'notify' ? 'notify' : 'silent',
@@ -41,11 +40,6 @@ export function saveSettings(db, patch) {
   if (patch.units) db.prepare('UPDATE settings SET `value` = ? WHERE `key` = ?').run(units, 'units')
   if (patch.machineAssignment != null) {
     db.prepare('UPDATE settings SET `value` = ? WHERE `key` = ?').run(patch.machineAssignment ? '1' : '0', 'machine_assignment')
-  }
-  if (patch.snowThreshold != null && patch.snowThreshold !== '') {
-    const inches = fromDisplay('snow', Number(patch.snowThreshold), units)
-    if (!Number.isFinite(inches) || inches < 0) throw new HttpError(400, 'Enter a snow amount.')
-    db.prepare('UPDATE settings SET `value` = ? WHERE `key` = ?').run(String(inches), 'snow_threshold_inches')
   }
   if (patch.jobEdgeNotify === 'notify' || patch.jobEdgeNotify === 'silent') putSetting(db, 'job_edge_notify', patch.jobEdgeNotify)
   return getSettings(db)
@@ -101,7 +95,6 @@ function publicSettings(settings) {
   return {
     units: settings.units,
     machineAssignment: settings.machineAssignment,
-    snowThreshold: settings.snowThreshold,
     snowUnit: settings.snowUnit,
     vapidPublic: settings.vapidPublic,
     jobEdgeNotify: settings.jobEdgeNotify,
@@ -1104,22 +1097,26 @@ export function copyPrevious(db, date, shift = 'morning') {
   return getPlan(db, date, shift)
 }
 
-export function pullTrigger(db, date, snowDisplay, shift = 'morning') {
+export function pullTrigger(db, date, snowDisplay, shift = 'morning', decision) {
   const settings = getSettings(db)
-  const inches = fromDisplay('snow', Number(snowDisplay), settings.units)
-  if (!Number.isFinite(inches) || inches < 0) throw new HttpError(400, 'Enter how much snow has fallen.')
+  const choice = decision === 'no_go' ? 'no_go' : decision === 'go' ? 'go' : ''
+  if (!choice) throw new HttpError(400, 'Choose go or no-go.')
+  let inches = null
+  if (snowDisplay != null && snowDisplay !== '') {
+    inches = fromDisplay('snow', Number(snowDisplay), settings.units)
+    if (inches == null || inches < 0) throw new HttpError(400, 'Enter a snow amount, or leave it blank.')
+  }
   const day = ensureDay(db, date, shift)
-  const threshold = Number(db.prepare('SELECT `value` FROM settings WHERE `key` = ?').get('snow_threshold_inches').value)
   db.prepare('UPDATE days SET snow_inches = ?, trigger_at = ?, trigger_result = ? WHERE id = ?').run(
-    inches, nowIso(), inches < threshold ? 'no_go' : 'go', day.id,
+    inches, nowIso(), choice, day.id,
   )
   const operators = new Map()
   for (const stop of stopsFor(db, day.id)) {
     for (const seat of crewFor(db, stop.id)) operators.set(seat.operator_id, seat)
   }
   const messages = []
-  if (inches < threshold) {
-    const body = `Hold. Snow is under the go threshold (${formatMeasure('snow', threshold, settings.units)}). No release.`
+  if (choice === 'no_go') {
+    const body = 'No-go. The shift is held.'
     for (const operatorId of operators.keys()) messages.push(...notifyOperator(db, day, operatorId, 'hold', body))
     return { result: 'no_go', messages: messages.map(publicMessage) }
   }

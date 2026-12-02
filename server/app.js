@@ -207,7 +207,7 @@ async function route(db, method, url, body, user, token) {
     removeStop(db, stopId[1])
     return { body: { ok: true } }
   }
-  if (method === 'POST' && path === '/api/trigger') return { body: pullTrigger(db, body.date, body.snow, body.shift) }
+  if (method === 'POST' && path === '/api/trigger') return { body: pullTrigger(db, body.date, body.snow, body.shift, body.decision) }
   if (method === 'POST' && path === '/api/plan/stop') return { body: stopDay(db, body.date, body.shift) }
   if (method === 'PATCH' && path === '/api/settings') return { body: saveSettings(db, body) }
   if (method === 'POST' && path === '/api/operators') return { body: saveOperator(db, body) }

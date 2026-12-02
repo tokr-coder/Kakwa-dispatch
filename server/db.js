@@ -328,6 +328,7 @@ function migrate(db) {
   if (Number(installed.total) > 0 && !db.prepare('SELECT `value` FROM settings WHERE `key` = ?').get('job_edge_notify')) {
     db.prepare('INSERT INTO settings (`key`, `value`) VALUES (?, ?)').run('job_edge_notify', 'silent')
   }
+  db.prepare('DELETE FROM settings WHERE `key` = ?').run('snow_threshold_inches')
   const shared = db.prepare(`SELECT sites.id, sites.name AS site_name, clients.name AS client_name
     FROM sites JOIN clients ON clients.id = sites.client_id
     WHERE sites.client_id IN (
@@ -347,7 +348,6 @@ function seed(db) {
   const settings = {
     units: 'imperial',
     machine_assignment: '0',
-    snow_threshold_inches: '2',
     vapid_public: keys.publicKey,
     vapid_private: keys.privateKey,
     job_edge_notify: 'silent',
