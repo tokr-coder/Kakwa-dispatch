@@ -1145,23 +1145,22 @@ function clockLabel(value) {
   return `${hour}:${String(minute).padStart(2, '0')} ${suffix}`
 }
 
-function timelineOpen(stopId, nextId) {
-  const saved = state.timelineOpen?.[stopId]
-  if (saved != null) return saved
-  return stopId === nextId
+function openTimelineId(nextId) {
+  if (state.timelineFor !== nextId) return nextId
+  return state.timelineOpenId ?? nextId
 }
 
 function operatorTimeline(plan, step) {
   const nextId = step.site?.id || ''
   const me = currentOperatorId()
   return `<div class="timeline">${plan.stops.map((stop) => {
-    const open = timelineOpen(stop.id, nextId)
+    const open = openTimelineId(nextId) === stop.id
     const done = Boolean(stop.endedAt)
     const name = stop.isReturn ? `Return · ${stop.siteName}` : stop.siteName
     const when = done ? `Done · ${stop.startedLabel || '—'}–${stop.endedLabel || '—'}` : (stop.windowLabel || '')
     const others = (stop.crew || []).filter((seat) => seat.operatorId !== me).map((seat) => seat.operatorLabel)
     return `<div class="timeline-stop">
-      <button type="button" class="line-toggle" data-act="toggle-timeline" data-id="${esc(stop.id)}" aria-expanded="${open ? 'true' : 'false'}" aria-label="${esc(name)}, ${open ? 'hide' : 'show'} details">
+      <button type="button" class="line-toggle" data-act="toggle-timeline" data-id="${esc(stop.id)}" data-next="${esc(nextId)}" aria-expanded="${open ? 'true' : 'false'}" aria-label="${esc(name)}, ${open ? 'hide' : 'show'} details">
         <span class="line-copy"><span class="line-name">${esc(name)}</span><span class="line-when">${esc(when)}</span></span>
         <span class="line-mark" aria-hidden="true">${open ? 'Hide' : 'Show'}</span>
       </button>
@@ -1190,14 +1189,8 @@ function wizardBody(plan) {
       ? group.machines.map((item) => `<button type="button" class="tap" data-act="claim-machine" data-id="${esc(item.id)}" data-code="${esc(item.code)}"><span class="tap-title">${esc(item.code)}</span><span class="muted">${esc(group.label)}</span></button>`).join('')
       : `<p class="muted">No ${esc(group.label.toLowerCase())} is free.</p>`).join('')
   }
-  if ((step.step === 'start' && site && plan.stops.some((stop) => stop.endedAt)) || step.step === 'done') {
+  if (step.step === 'start' || step.step === 'done') {
     return `${step.step === 'done' ? '<p class="ok">That is the list.</p>' : ''}${operatorTimeline(plan, step)}`
-  }
-  if (step.step === 'start' && site) {
-    const others = (step.others || []).map((item) => `<button type="button" class="tap" data-act="start-site" data-id="${esc(item.id)}" data-name="${esc(item.siteName)}"><span class="tap-title">Start ${esc(item.siteName)}</span>${item.isReturn ? '<span class="muted">Return</span>' : '<span class="muted">Skip to this site</span>'}</button>`).join('')
-    return `<p>${esc(site.windowLabel)}</p>
-      <button type="button" class="primary" data-act="start-site" data-id="${esc(site.id)}" data-name="${esc(site.siteName)}">Start ${esc(site.siteName)}</button>
-      ${others ? `<p class="muted">Skip to a different site</p>${others}` : ''}`
   }
   if (step.step === 'start-meter' && site && machine) {
     return `<form class="stack" data-form="start-reading">
@@ -1243,10 +1236,9 @@ async function operatorHome() {
   const operatorId = currentOperatorId()
   const plan = (await api(shiftQuery(`/api/operator?date=${state.date}&operatorId=${operatorId}`))).payload
   const step = plan.shiftStep || { step: 'waiting' }
-  const timeline = (step.step === 'start' || step.step === 'done') && (plan.stops || []).some((stop) => stop.endedAt)
   return screen({
     kicker: plan.operator.label,
-    title: timeline && step.step === 'start' ? 'The plan' : stepTitle(step),
+    title: step.step === 'start' ? 'The plan' : stepTitle(step),
     lede: step.step === 'start' && step.site?.isReturn ? 'Same site, coming back.' : '',
     back: state.me.role === 'dispatcher' ? '#/home' : '',
     body: `${whenControl()}${wizardBody(plan)}${state.me.role === 'dispatcher' ? '<button class="back" type="button" data-act="clear-acting">Switch operator</button>' : ''}`,
@@ -1846,8 +1838,9 @@ const actions = {
   },
   'toggle-timeline'(button) {
     const id = button.dataset.id
-    state.timelineOpen = state.timelineOpen || {}
-    state.timelineOpen[id] = button.getAttribute('aria-expanded') !== 'true'
+    const nextId = button.dataset.next || ''
+    state.timelineFor = nextId
+    state.timelineOpenId = button.getAttribute('aria-expanded') === 'true' ? '' : id
     draw()
   },
   'toggle-crew'(button) {
