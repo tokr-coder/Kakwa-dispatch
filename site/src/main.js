@@ -1137,11 +1137,29 @@ function readingFields(machine, ending) {
   return hours + km
 }
 
+function workGlance(plan, brief) {
+  const stop = (plan.stops || []).find((item) => item.id === brief.id) || {}
+  const seat = (stop.crew || []).find((item) => item.operatorId === currentOperatorId())
+  const started = stop.clockInLabel || stop.startedLabel || ''
+  const end = clockLabel(stop.windowEnd)
+  const leave = stop.releaseLabel ? `<p>Leave at ${esc(stop.releaseLabel)}</p>` : ''
+  const team = seat?.switchTo ? `Team ${seat.switchTo}` : 'another team'
+  const job = seat?.releaseLabel ? `<p>Switch to ${esc(team)} at ${esc(seat.releaseLabel)}</p>` : ''
+  return `<div class="glance">
+    ${brief.isReturn || stop.isReturn ? '<p class="muted">Same site, coming back.</p>' : ''}
+    <p><span class="muted">Hazards</span> ${esc(stop.hazards || 'None')}</p>
+    <p><span class="muted">Notes</span> ${esc(stop.notes || 'None')}</p>
+    <p><span class="muted">Started</span> ${esc(started || '—')}</p>
+    <p><span class="muted">Should end</span> ${esc(end || '—')}</p>
+    ${leave}${job}
+  </div>`
+}
+
 function stepTitle(step) {
   if (step.step === 'machine') return 'Which machine are you using?'
   if (step.step === 'start') return `${step.site?.isReturn ? 'Return to ' : 'Start '}${step.site?.siteName || 'the site'}`
   if (step.step === 'start-meter') return 'Starting reading'
-  if (step.step === 'finish') return 'Stop work'
+  if (step.step === 'finish') return step.site?.siteName || 'This site'
   if (step.step === 'end-meter') return 'Ending reading'
   if (step.step === 'done') return 'That is the list'
   if (step.step === 'stopped') return 'The day is stopped'
@@ -1215,7 +1233,7 @@ function wizardBody(plan) {
   if (step.step === 'finish' && site) {
     const sand = site.workflow === 'sanding' ? (state.catalog?.sandSteps || []).map((item) => `<button class="tap" type="button" data-act="set-sand" data-id="${esc(site.id)}" data-yards="${item.yards}"><span class="tap-title">${esc(item.label)}</span></button>`).join('') : ''
     const haul = site.workflow === 'hauling' ? `<button class="tap" type="button" data-act="add-load" data-id="${esc(site.id)}"><span class="tap-title">Add a load</span></button>` : ''
-    return `<p>${esc(site.siteName)}</p>
+    return `${workGlance(plan, site)}
       ${sand}${haul}
       <button type="button" class="primary" data-act="finish-site" data-id="${esc(site.id)}" data-outcome="complete">The site is complete</button>
       <button type="button" class="tap" data-act="finish-site" data-id="${esc(site.id)}" data-outcome="partial"><span class="tap-title">Partly done</span><span class="muted">It goes back on the plan later.</span></button>
@@ -1249,12 +1267,14 @@ async function operatorHome() {
   const operatorId = currentOperatorId()
   const plan = (await api(shiftQuery(`/api/operator?date=${state.date}&operatorId=${operatorId}`))).payload
   const step = plan.shiftStep || { step: 'waiting' }
+  const asDispatcher = state.me.role === 'dispatcher'
+  const onSite = step.step === 'finish'
   return screen({
-    kicker: plan.operator.label,
+    kicker: onSite && !asDispatcher ? '' : plan.operator.label,
     title: step.step === 'start' ? 'The plan' : stepTitle(step),
     lede: step.step === 'start' && step.site?.isReturn ? 'Same site, coming back.' : '',
-    back: state.me.role === 'dispatcher' ? '#/home' : '',
-    body: `${whenControl()}${wizardBody(plan)}${state.me.role === 'dispatcher' ? '<button class="back" type="button" data-act="clear-acting">Switch operator</button>' : ''}`,
+    back: asDispatcher ? '#/home' : '',
+    body: `${asDispatcher ? whenControl() : ''}${wizardBody(plan)}${asDispatcher ? '<button class="back" type="button" data-act="clear-acting">Switch operator</button>' : ''}`,
   })
 }
 

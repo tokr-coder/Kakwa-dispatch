@@ -216,7 +216,9 @@ body.signed-in .menu-btn { display: inline-flex; }
   text-transform: uppercase;
   line-height: 1.05;
 }
-.screen-h h1 { font-size: 2rem; }
+.screen-h h1 { font-size: 2rem; overflow-wrap: anywhere; }
+.glance { display: flex; flex-direction: column; gap: 6px; min-width: 0; margin-bottom: 14px; }
+.glance p { overflow-wrap: anywhere; }
 .screen-h p, .card h2 { margin-top: 4px; }
 .card h2, .tap-title { font-size: 1.45rem; }
 .card h2 a {
