@@ -811,8 +811,15 @@ async function trigger() {
         <button class="primary" type="button" data-act="decide-shift" data-decision="go">It's a go</button>
         <button class="tap" type="button" data-act="decide-shift" data-decision="no_go"><span class="tap-title">No-go</span></button>
       </form>
-      ${(state.triggerResult?.messages || []).map((message) => `<article class="card"><p class="kicker">${esc(message.channel)} · not delivered</p><p>${esc(message.body)}</p></article>`).join('')}`,
+      ${triggerLog(state.triggerResult?.messages)}`,
   })
+}
+
+function triggerLog(messages) {
+  if (!messages?.length) return ''
+  const lines = messages.map((message) => `${message.channel} · not delivered · ${message.body}`).join('\n')
+  const rows = lines.split('\n').reduce((count, line) => count + Math.max(1, Math.ceil(line.length / 36)), 0)
+  return `<label class="field"><span>SMS and push log</span><textarea class="log" readonly rows="${Math.min(18, Math.max(6, rows))}">${esc(lines)}</textarea></label>`
 }
 
 async function outbox() {

@@ -1235,46 +1235,30 @@ export function pullTrigger(db, date, snowDisplay, shift = 'morning', decision) 
     for (const operatorId of operators.keys()) messages.push(...notifyOperator(db, day, operatorId, 'hold', body))
     return { result: 'no_go', messages: messages.map(publicMessage) }
   }
-  for (const stop of stopsFor(db, day.id).filter((item) => item.workflow !== 'sanding')) {
+  const ready = new Map()
+  const holds = []
+  for (const stop of stopsFor(db, day.id)) {
     const site = db.prepare('SELECT * FROM sites WHERE id = ?').get(stop.site_id)
     const workflow = workflowById(stop.workflow)
-    if (site.bylaw_earliest != null && stop.window_start < site.bylaw_earliest) {
+    const held = site.bylaw_earliest != null && stop.window_start < site.bylaw_earliest
+    const start = held ? site.bylaw_earliest : stop.window_start
+    if (held) {
       const reason = `Noise bylaw: not before ${labelTime(site.bylaw_earliest)}. Updated slot ${labelTime(site.bylaw_earliest)}–${labelTime(stop.window_end)}.`
       db.prepare(`UPDATE stops SET status = 'hold', hold_reason = ?, released_start = ? WHERE id = ?`).run(reason, site.bylaw_earliest, stop.id)
       const body = `Hold. ${workflow.label} at ${site.name}. ${reason}`
-      for (const seat of crewFor(db, stop.id)) messages.push(...notifyOperator(db, day, seat.operator_id, 'hold', body))
+      for (const seat of crewFor(db, stop.id)) holds.push({ operatorId: seat.operator_id, body })
     } else {
       db.prepare(`UPDATE stops SET status = 'go', hold_reason = '', released_start = ? WHERE id = ?`).run(stop.window_start, stop.id)
-      const leave = stop.release_at == null ? '' : ` Leave for the next site at ${labelTime(stop.release_at)}.`
-      const from = stop.from_site_id ? ` From ${siteName(db, stop.from_site_id)}.` : ''
-      const body = `Go. ${workflow.label} at ${site.name}. Start ${labelTime(stop.window_start)}.${from}${leave}`
-      for (const seat of crewFor(db, stop.id)) messages.push(...notifyOperator(db, day, seat.operator_id, 'go', body))
     }
-  }
-  const sanding = stopsFor(db, day.id, 'sanding')
-  const byOperator = new Map()
-  for (const stop of sanding) {
     for (const seat of crewFor(db, stop.id)) {
-      const list = byOperator.get(seat.operator_id) || []
-      list.push(stop)
-      byOperator.set(seat.operator_id, list)
+      const current = ready.get(seat.operator_id)
+      if (current == null || start < current) ready.set(seat.operator_id, start)
     }
   }
-  for (const [operatorId, list] of byOperator) {
-    const parts = list.map((stop) => {
-      const site = db.prepare('SELECT * FROM sites WHERE id = ?').get(stop.site_id)
-      if (site.bylaw_earliest != null && stop.window_start < site.bylaw_earliest) {
-        db.prepare(`UPDATE stops SET status = 'hold', hold_reason = ?, released_start = ? WHERE id = ?`).run(
-          `Noise bylaw: not before ${labelTime(site.bylaw_earliest)}.`, site.bylaw_earliest, stop.id,
-        )
-        return `${site.name} hold until ${labelTime(site.bylaw_earliest)}`
-      }
-      db.prepare(`UPDATE stops SET status = 'go', released_start = ? WHERE id = ?`).run(stop.window_start, stop.id)
-      return `${site.name} ${labelTime(stop.window_start)}–${labelTime(stop.window_end)}`
-    })
-    const body = `Go. Sanding, in order: ${parts.join('; ')}.`
-    messages.push(...notifyOperator(db, day, operatorId, 'go', body))
+  for (const [operatorId, start] of ready) {
+    messages.push(...notifyOperator(db, day, operatorId, 'go', `It's a go. Get ready. Start ${labelTime(start)}.`))
   }
+  for (const hold of holds) messages.push(...notifyOperator(db, day, hold.operatorId, 'hold', hold.body))
   return { result: 'go', messages: messages.map(publicMessage) }
 }
 

@@ -403,6 +403,7 @@ body.signed-in .menu-btn { display: inline-flex; }
   width: 100%;
 }
 .field textarea { min-height: 96px; }
+textarea.log { white-space: pre-wrap; overflow-wrap: anywhere; font-weight: 400; resize: vertical; }
 .row { display: flex; gap: 8px; }
 .row > * { flex: 1; }
 .empty { color: var(--muted); }
