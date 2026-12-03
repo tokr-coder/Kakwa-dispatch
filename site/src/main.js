@@ -153,8 +153,8 @@ async function render(path) {
   if (detail) return stopDetail(detail[1])
   if (path === '/operator' || path.startsWith('/operator/stop/') || path.startsWith('/operator/meter/')) return operatorHome()
   if (path === '/operator/preference') return screen({ title: 'Settings', back: '#/setup/units', body: '<p class="muted">Job start and end is set for the whole crew on the Settings page.</p>' })
-  const swap = path.match(/^\/operator\/breakdown\/([^/]+)$/)
-  if (swap) return breakdownScreen(swap[1])
+  const swap = path.match(/^\/operator\/swap\/([^/]+)$/)
+  if (swap) return swapScreen(swap[1])
   return screen({ title: 'Not found', back: '#/home', body: '' })
 }
 
@@ -389,7 +389,8 @@ async function planView(workflow) {
           <label class="field"><span>Starts at</span><input type="time" data-act="plan-start" data-workflow="${esc(workflow)}" value="${esc(plan.starts?.[workflow] || '')}" ${begun ? 'disabled' : ''}></label>
           ${chooseCrew(workflow, plan)}
           ${stops.length ? `<ol class="steps">${stops.map((stop, index) => card(stop, index, stops, plan.settings.machineAssignment, teams)).join('')}</ol>` : '<p class="empty">Nothing on this team yet.</p>'}
-          <a class="primary" href="#/wizard/${workflow}/site">Add</a>
+          ${(plan.teamCrew?.[workflow]?.[String(team)] || []).length ? `<a class="primary" href="#/wizard/${workflow}/site">Add</a>` : '<button type="button" class="primary" disabled>Add</button>'}
+          <button type="button" class="back wide" data-go="#/home">Done</button>
         </div>
       </div>
       ${crewDialog(workflow, plan)}
@@ -641,7 +642,13 @@ async function wizardView(workflow, step) {
     go(`#/wizard/${workflow}/confirm`)
     return ''
   }
-  if (step === 'site') return pickSite(workflow, step)
+  if (step === 'site') {
+    if (!teamCrew(workflow).length) {
+      go(`#/plan/${workflow}`)
+      return ''
+    }
+    return pickSite(workflow, step)
+  }
   if (step === 'window') return windowStep()
   if (step === 'times') return haulTimes()
   if (step === 'operators') return operatorStep(workflow)
@@ -665,12 +672,11 @@ function pickSite(workflow) {
           <p class="site-name">${esc(site.name)}</p>
           <p class="muted">${esc(site.address)}</p>
           ${tags(site.tags)}
-          ${unavailable ? '<p class="muted">Already on this plan</p>' : ''}
           ${site.bylawEarliest ? `<p class="muted">Not before ${esc(site.bylawEarliest)}</p>` : ''}
         </div>
-        <button type="button" class="add-site" data-act="add-listed-site" data-id="${esc(site.id)}" ${unavailable ? 'disabled' : ''}>Add</button>
+        <button type="button" class="add-site" data-act="add-listed-site" data-id="${esc(site.id)}" ${unavailable ? 'disabled' : ''}>${unavailable ? 'Added' : 'Add'}</button>
       </article>`
-    }).join('')}</div>`,
+    }).join('')}<button type="button" class="back wide" data-go="#/plan/${workflow}">Done Adding Sites</button></div>`,
   })
 }
 
@@ -1246,7 +1252,7 @@ function wizardBody(plan) {
       <label class="field"><span>Comment</span><textarea data-site-comment data-stop="${esc(site.id)}">${esc(state.siteComment || '')}</textarea></label>
       <button type="button" class="primary done" data-act="finish-site" data-id="${esc(site.id)}" data-outcome="complete"><span class="tap-title">Done</span><span class="done-line">The site is complete</span></button>
       <button type="button" class="tap" data-act="finish-site" data-id="${esc(site.id)}" data-outcome="partial"><span class="tap-title">Partly done</span><span class="muted">It goes back on the plan later.</span></button>
-      <button type="button" class="tap" data-act="open-breakdown" data-id="${esc(site.id)}"><span class="tap-title">Breakdown — swap machine</span></button>`
+      <button type="button" class="tap" data-act="open-swap" data-id="${esc(site.id)}"><span class="tap-title">Swap machine</span></button>`
   }
   if (step.step === 'end-meter' && site && machine) {
     return `<form class="stack" data-form="end-reading">
@@ -1304,7 +1310,7 @@ function readingMachine(machine, role) {
   </div>`
 }
 
-async function breakdownScreen(stopId) {
+async function swapScreen(stopId) {
   const operatorId = currentOperatorId()
   const plan = (await api(shiftQuery(`/api/operator?date=${state.date}&operatorId=${operatorId}`))).payload
   const stop = plan.stops.find((item) => item.id === stopId)
@@ -1318,16 +1324,16 @@ async function breakdownScreen(stopId) {
   }
   const next = options.find((item) => item.id === state.form.toMachineId)
   return screen({
-    kicker: 'Breakdown',
+    kicker: 'Machine swap',
     title: current ? `Leave ${current.code}` : 'No machine yet',
     lede: 'The dispatcher sees the swap. The notice is logged, not sent.',
     back: `#/operator/stop/${stopId}`,
     body: `${options.map((item) => `<button type="button" class="tap ${state.form.toMachineId === item.id ? 'is-on' : ''}" data-act="set-form" data-key="toMachineId" data-value="${item.id}"><span class="tap-title">${esc(item.code)}</span></button>`).join('')}
-      <form class="stack" data-form="breakdown">
+      <form class="stack" data-form="swap">
         <input type="hidden" name="stopId" value="${stopId}">
         ${readingMachine(current, 'leave')}
         ${readingMachine(next, 'take')}
-        <label class="field"><span>Note</span><input name="note" value="Breakdown — swap loader"></label>
+        <label class="field"><span>Note</span><input name="note" value="Swap machine"></label>
         <button class="primary" type="submit">Swap machine</button>
       </form>`,
   })
@@ -1909,10 +1915,10 @@ const actions = {
     state.commentFor = ''
     go('#/operator', button.dataset.outcome === 'partial' ? 'Partly done. It goes back on the plan later.' : 'The site is complete.')
   },
-  'open-breakdown'(button) {
+  'open-swap'(button) {
     state.siteComment = document.querySelector('[data-site-comment]')?.value ?? state.siteComment ?? ''
     state.commentFor = button.dataset.id
-    go(`#/operator/breakdown/${button.dataset.id}`)
+    go(`#/operator/swap/${button.dataset.id}`)
   },
   async 'end-reading'(data) {
     const result = await api('/api/operator/close', { method: 'POST', body: {
@@ -2051,7 +2057,7 @@ const actions = {
     if (result.status !== 200) return fail(result.payload.error)
     go(location.hash, 'Load counted.')
   },
-  async breakdown(data) {
+  async swap(data) {
     const result = await api('/api/breakdown', { method: 'POST', body: {
       stopId: data.stopId,
       operatorId: currentOperatorId(),

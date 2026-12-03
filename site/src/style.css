@@ -388,6 +388,11 @@ body.signed-in .menu-btn { display: inline-flex; }
   align-self: flex-start;
   padding: 0 14px;
 }
+.back.wide {
+  align-self: stretch;
+  justify-content: center;
+  width: 100%;
+}
 .primary {
   display: flex;
   align-items: center;

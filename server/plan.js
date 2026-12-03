@@ -1356,7 +1356,7 @@ export function startMeter(db, { stopId, operatorId, machineId, readings }) {
   if (!machine) throw new HttpError(400, 'Pick a machine.')
   if (machine.type !== MACHINE_TYPE[stop.workflow]) throw new HttpError(400, `${machine.code} is not used for this work.`)
   if (seat.machine_id && seat.machine_id !== machine.id) {
-    throw new HttpError(400, 'Use the breakdown swap to change machines mid-shift.')
+    throw new HttpError(400, 'Use the machine swap to change machines mid-shift.')
   }
   const open = db.prepare(`SELECT * FROM meter_stints WHERE operator_id = ? AND machine_id = ? AND end_reading IS NULL`).get(operatorId, machine.id)
   if (open) throw new HttpError(400, 'Finish the open meter reading first.')
@@ -1409,7 +1409,7 @@ export function endMeter(db, { stopId, operatorId, machineId, readings }) {
 export function breakdown(db, { stopId, operatorId, toMachineId, ending, starting, note, siteComment }) {
   const stop = mustStop(db, stopId)
   const seat = crewFor(db, stop.id).find((item) => item.operator_id === operatorId)
-  if (!seat?.machine_id) throw new HttpError(400, 'Get into a machine before reporting a breakdown.')
+  if (!seat?.machine_id) throw new HttpError(400, 'Get into a machine before swapping.')
   const from = db.prepare('SELECT * FROM machines WHERE id = ?').get(seat.machine_id)
   const to = db.prepare('SELECT * FROM machines WHERE id = ? AND active = 1').get(toMachineId)
   if (!to || to.id === from.id) throw new HttpError(400, 'Pick a different machine.')
@@ -1438,7 +1438,7 @@ export function breakdown(db, { stopId, operatorId, toMachineId, ending, startin
       )`).run(to.id, operatorId, from.id, day.id)
     saveShift(db, day.id, operatorId, { machineId: to.id })
     const written = String(siteComment || '').trim()
-    const text = `Breakdown — swap loader. ${seat.operator_label} moved from ${from.code} to ${to.code}. ${note || ''} ${written}`.replace(/\s+/g, ' ').trim()
+    const text = `Machine swap. ${seat.operator_label} moved from ${from.code} to ${to.code}. ${note || ''} ${written}`.replace(/\s+/g, ' ').trim()
     db.prepare('UPDATE stops SET driver_note = ? WHERE id = ?').run(text.slice(0, 280), stop.id)
     if (ticket) {
       for (const meter of ['hours', 'km']) {
@@ -1890,7 +1890,7 @@ export function finishVisit(db, { stopId, operatorId, outcome, comment }) {
   if (comment !== undefined) {
     const written = String(comment).slice(0, 280)
     const current = stop.driver_note || ''
-    const next = current.startsWith('Breakdown —')
+    const next = current.startsWith('Machine swap') || current.startsWith('Breakdown —')
       ? (written.trim() && !current.includes(written.trim()) ? `${current} ${written.trim()}` : current).slice(0, 280)
       : written
     db.prepare('UPDATE stops SET driver_note = ? WHERE id = ?').run(next, stop.id)

@@ -894,7 +894,7 @@ test('a site comment is kept when the operator finishes, leaves it partly done, 
   await operator('/api/operator/machine', { method: 'POST', body: { date: broken, machineId: 'ht-2' } })
   await operator('/api/operator/start', { method: 'POST', body: { stopId: swapStop.payload.stop.id } })
   const swap = await operator('/api/breakdown', { method: 'POST', body: {
-    stopId: swapStop.payload.stop.id, toMachineId: 'ht-5', note: 'Breakdown — swap loader', siteComment: 'Hydraulic leak',
+    stopId: swapStop.payload.stop.id, toMachineId: 'ht-5', note: 'Swap machine', siteComment: 'Hydraulic leak',
     starting: { km: 1001 },
   } })
   assert.equal(swap.status, 200, swap.payload.error)
