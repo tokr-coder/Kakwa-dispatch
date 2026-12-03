@@ -194,7 +194,7 @@ async function route(db, method, url, body, user, token) {
   const stopTeam = path.match(/^\/api\/stops\/([^/]+)\/team$/)
   if (method === 'POST' && stopTeam) return { body: moveToTeam(db, stopTeam[1], body.team) }
   const stopRelease = path.match(/^\/api\/stops\/([^/]+)\/release$/)
-  if (method === 'POST' && stopRelease) return { body: scheduleSwitch(db, stopRelease[1], body) }
+  if (method === 'POST' && stopRelease) return { body: await scheduleSwitch(db, stopRelease[1], body) }
   const stopReturn = path.match(/^\/api\/stops\/([^/]+)\/return$/)
   if (method === 'POST' && stopReturn) return { body: scheduleReturn(db, stopReturn[1]) }
   const stopNote = path.match(/^\/api\/stops\/([^/]+)\/note$/)
@@ -202,15 +202,15 @@ async function route(db, method, url, body, user, token) {
   const stopLong = path.match(/^\/api\/stops\/([^/]+)\/long$/)
   if (method === 'POST' && stopLong) return { body: { stops: runLong(db, stopLong[1], body.minutes) } }
   const stopSwitch = path.match(/^\/api\/stops\/([^/]+)\/switch$/)
-  if (method === 'POST' && stopSwitch) return { body: switchSite(db, { stopId: stopSwitch[1], ...body }) }
+  if (method === 'POST' && stopSwitch) return { body: await switchSite(db, { stopId: stopSwitch[1], ...body }) }
   const stopId = path.match(/^\/api\/stops\/([^/]+)$/)
   if (method === 'PATCH' && stopId) return { body: updateStop(db, stopId[1], body) }
   if (method === 'DELETE' && stopId) {
     removeStop(db, stopId[1])
     return { body: { ok: true } }
   }
-  if (method === 'POST' && path === '/api/trigger') return { body: pullTrigger(db, body.date, body.snow, body.shift, body.decision) }
-  if (method === 'POST' && path === '/api/plan/stop') return { body: stopDay(db, body.date, body.shift) }
+  if (method === 'POST' && path === '/api/trigger') return { body: await pullTrigger(db, body.date, body.snow, body.shift, body.decision) }
+  if (method === 'POST' && path === '/api/plan/stop') return { body: await stopDay(db, body.date, body.shift) }
   if (method === 'PATCH' && path === '/api/settings') return { body: saveSettings(db, body) }
   if (method === 'POST' && path === '/api/operators') return { body: saveOperator(db, body) }
   const operator = path.match(/^\/api\/operators\/([^/]+)$/)
@@ -249,20 +249,20 @@ async function route(db, method, url, body, user, token) {
     return { body: claimMachine(db, { ...body, operatorId: actingOperator(user, body.operatorId) }) }
   }
   if (method === 'POST' && path === '/api/operator/start') {
-    return { body: startVisit(db, { ...body, operatorId: actingOperator(user, body.operatorId) }) }
+    return { body: await startVisit(db, { ...body, operatorId: actingOperator(user, body.operatorId) }) }
   }
   if (method === 'POST' && path === '/api/operator/finish') {
-    return { body: finishVisit(db, { ...body, operatorId: actingOperator(user, body.operatorId) }) }
+    return { body: await finishVisit(db, { ...body, operatorId: actingOperator(user, body.operatorId) }) }
   }
   if (method === 'POST' && path === '/api/operator/close') {
-    return { body: closeVisit(db, { ...body, operatorId: actingOperator(user, body.operatorId) }) }
+    return { body: await closeVisit(db, { ...body, operatorId: actingOperator(user, body.operatorId) }) }
   }
   if (method === 'POST' && path === '/api/clock') {
     const operatorId = actingOperator(user, body.operatorId)
-    return { body: clock(db, { ...body, operatorId }) }
+    return { body: await clock(db, { ...body, operatorId }) }
   }
   if (method === 'POST' && path === '/api/meters/start') {
-    return { body: startMeter(db, { ...body, operatorId: actingOperator(user, body.operatorId) }) }
+    return { body: await startMeter(db, { ...body, operatorId: actingOperator(user, body.operatorId) }) }
   }
   if (method === 'POST' && path === '/api/meters/end') {
     return { body: endMeter(db, { ...body, operatorId: actingOperator(user, body.operatorId) }) }
@@ -272,10 +272,10 @@ async function route(db, method, url, body, user, token) {
   }
   if (method === 'POST' && path === '/api/weather') return { body: setWeather(db, body.date, body.note, body.shift) }
   if (method === 'POST' && path === '/api/sand') {
-    return { body: setSand(db, { ...body, operatorId: actingOperator(user, body.operatorId) }) }
+    return { body: await setSand(db, { ...body, operatorId: actingOperator(user, body.operatorId) }) }
   }
   if (method === 'POST' && path === '/api/loads') {
-    return { body: addLoad(db, { ...body, operatorId: actingOperator(user, body.operatorId) }) }
+    return { body: await addLoad(db, { ...body, operatorId: actingOperator(user, body.operatorId) }) }
   }
   if (method === 'POST' && path === '/api/preference') {
     const operatorId = actingOperator(user, body.operatorId)
@@ -287,7 +287,7 @@ async function route(db, method, url, body, user, token) {
     const keys = JSON.stringify(body.keys || {})
     db.prepare(`INSERT INTO push_subscriptions (id, user_id, endpoint, keys_json) VALUES (?, ?, ?, ?)
       ON DUPLICATE KEY UPDATE keys_json = ?`).run(id, user.id, body.endpoint, keys, keys)
-    return { body: { saved: true, delivered: false, notice: 'The browser subscription is saved. Pushes are only logged in this build. Nothing is delivered to a phone.' } }
+    return { body: { saved: true, delivered: false, notice: 'Notifications are on for this phone.' } }
   }
   throw new HttpError(404, 'Not found.')
 }

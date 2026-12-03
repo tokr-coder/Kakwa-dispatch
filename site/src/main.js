@@ -829,9 +829,14 @@ async function trigger() {
   })
 }
 
+function deliveryLabel(message) {
+  if (message.channel === 'sms') return 'simulated'
+  return message.delivered ? 'delivered' : 'not delivered'
+}
+
 function triggerLog(messages) {
   if (!messages?.length) return ''
-  const lines = messages.map((message) => `${message.channel} · not delivered · ${message.body}`).join('\n')
+  const lines = messages.map((message) => `${message.channel} · ${deliveryLabel(message)} · ${message.body}`).join('\n')
   const rows = lines.split('\n').reduce((count, line) => count + Math.max(1, Math.ceil(line.length / 36)), 0)
   return `<label class="field"><span>SMS and push log</span><textarea class="log" readonly rows="${Math.min(18, Math.max(6, rows))}">${esc(lines)}</textarea></label>`
 }
@@ -842,9 +847,9 @@ async function outbox() {
   return screen({
     kicker: 'Outbox',
     title: 'Messages',
-    lede: 'These are the texts and pushes that would be sent. None of them were delivered to a phone.',
+    lede: 'Texts are logged here and are not sent. A push says delivered only when the phone accepted it.',
     back: state.me.role === 'dispatcher' ? '#/home' : '#/operator',
-    body: messages.length ? messages.map((message) => `<article class="card"><p class="kicker">${esc(message.channel)} · ${esc(message.kind)} · not delivered</p><p>${esc(message.body)}</p></article>`).join('') : '<p class="empty">No messages for this day.</p>',
+    body: messages.length ? messages.map((message) => `<article class="card"><p class="kicker">${esc(message.channel)} · ${esc(message.kind)} · ${esc(deliveryLabel(message))}</p><p>${esc(message.body)}</p></article>`).join('') : '<p class="empty">No messages for this day.</p>',
   })
 }
 
@@ -900,13 +905,13 @@ async function unitsScreen() {
     body: `<button type="button" class="toggle ${assigning ? 'is-on' : ''}" data-act="toggle-assignment">${assigning ? 'Assign Machines ON' : 'Assign Machines OFF'}</button>
       <p class="muted">Enforce assigning machines to operators</p>
       <form class="stack" data-form="save-units">
-        <label class="field"><span>Job start / end notification</span>
+        <label class="field"><span>Move to the next site</span>
           <select name="jobEdgeNotify">
             <option value="notify" ${state.form.jobEdgeNotify === 'notify' ? 'selected' : ''}>Notify</option>
             <option value="silent" ${state.form.jobEdgeNotify !== 'notify' ? 'selected' : ''}>Silent</option>
           </select>
         </label>
-        <p class="muted">Send operators a notification when it's time to move to the next site.</p>
+        <p class="muted">Notify sends a push when it is time to move to the next site. A go, a hold, and a team switch still notify when this is Silent.</p>
         ${choice('units', [['imperial', 'Imperial'], ['metric', 'Metric']])}
         <button class="primary" type="submit">Save settings</button>
       </form>
@@ -1134,7 +1139,7 @@ function account() {
         <button class="primary" type="submit">Save password</button>
       </form>
       <button class="tap" type="button" data-act="add-passkey"><span class="tap-title">Add a passkey</span></button>
-      <button class="tap" type="button" data-act="enable-push"><span class="tap-title">Allow notifications</span><span class="muted">Saved here. Pushes are only logged.</span></button>
+      <button class="tap" type="button" data-act="enable-push"><span class="tap-title">Allow notifications</span><span class="muted">Ask this phone to deliver notices.</span></button>
       <button class="back" type="button" data-act="logout">Sign out</button>`,
   })
 }
@@ -1291,7 +1296,7 @@ async function operatorHome() {
     title: step.step === 'start' ? 'The plan' : stepTitle(step),
     lede: step.step === 'start' && step.site?.isReturn ? 'Same site, coming back.' : '',
     back: asDispatcher ? '#/home' : '',
-    body: `${asDispatcher ? whenControl() : ''}${wizardBody(plan)}${asDispatcher ? '<button class="back" type="button" data-act="clear-acting">Switch operator</button>' : ''}`,
+    body: `${pushPrompt()}${asDispatcher ? whenControl() : ''}${wizardBody(plan)}${asDispatcher ? '<button class="back" type="button" data-act="clear-acting">Switch operator</button>' : ''}`,
   })
 }
 
@@ -1377,6 +1382,37 @@ function formatMinutes(total) {
   return `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`
 }
 
+function pushPrompt() {
+  if (state.me?.role !== 'operator' || typeof Notification === 'undefined') return ''
+  if (Notification.permission === 'granted') return ''
+  if (Notification.permission === 'denied') {
+    return '<p class="banner">Notifications are blocked on this phone. A notice stays in Messages and is not delivered here.</p>'
+  }
+  return '<button class="primary" type="button" data-act="enable-push">Allow notifications</button>'
+}
+
+function askNotificationPermission() {
+  if (typeof Notification === 'undefined') return Promise.resolve('unsupported')
+  if (Notification.permission !== 'default') return Promise.resolve(Notification.permission)
+  return Notification.requestPermission()
+}
+
+async function subscribePush() {
+  if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return false
+  if (!('serviceWorker' in navigator)) return false
+  const catalog = await ensureCatalog()
+  if (!catalog.settings?.vapidPublic) return false
+  const registration = await navigator.serviceWorker.register('./sw.js')
+  const ready = registration || await navigator.serviceWorker.ready
+  const existing = await ready.pushManager.getSubscription()
+  const subscription = existing || await ready.pushManager.subscribe({
+    userVisibleOnly: true,
+    applicationServerKey: vapidKey(catalog.settings.vapidPublic),
+  })
+  const result = await api('/api/push/subscribe', { method: 'POST', body: subscription.toJSON() })
+  return result.status === 200
+}
+
 function vapidKey(value) {
   const padding = '='.repeat((4 - (value.length % 4)) % 4)
   const base64 = (value + padding).replace(/-/g, '+').replace(/_/g, '/')
@@ -1388,17 +1424,21 @@ function vapidKey(value) {
 
 const actions = {
   async login(data) {
+    const permission = askNotificationPermission()
     const result = await api('/api/auth/login', { method: 'POST', body: data })
     if (result.status !== 200) return fail(result.payload.error)
     await signedIn(result.payload.user)
+    if ((await permission) === 'granted') await subscribePush().catch(() => {})
   },
   async 'passkey-login'() {
+    const permission = askNotificationPermission()
     try {
       const options = await api('/api/passkey/login/options', { method: 'POST', body: {} })
       const credential = await startAuthentication({ optionsJSON: options.payload })
       const result = await api('/api/passkey/login/verify', { method: 'POST', body: credential })
       if (result.status !== 200) return fail(result.payload.error)
       await signedIn(result.payload.user)
+      if ((await permission) === 'granted') await subscribePush().catch(() => {})
     } catch (error) {
       fail(error.message || 'The passkey was not accepted.')
     }
@@ -2005,12 +2045,15 @@ const actions = {
     }
   },
   async 'enable-push'() {
-    const catalog = await ensureCatalog()
-    const ready = await navigator.serviceWorker.ready
-    const subscription = await ready.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: vapidKey(catalog.settings.vapidPublic) })
-    const result = await api('/api/push/subscribe', { method: 'POST', body: subscription.toJSON() })
-    if (result.status !== 200) return fail(result.payload.error)
-    go('#/account', result.payload.notice)
+    try {
+      const choice = await askNotificationPermission()
+      if (choice !== 'granted') return fail('Notifications are off. Nothing will be delivered to this phone.')
+      const saved = await subscribePush()
+      if (!saved) return fail('This phone did not subscribe. Nothing will be delivered here.')
+      go(location.hash || '#/account', 'Notifications are on for this phone.')
+    } catch {
+      fail('This phone did not subscribe. Nothing will be delivered here.')
+    }
   },
   async logout() {
     await api('/api/auth/logout', { method: 'POST', body: {} })
@@ -2176,6 +2219,9 @@ async function restoreSession() {
     state.date = me.payload.today
   }
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {})
+  if (state.me?.role === 'operator' && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+    subscribePush().catch(() => {})
+  }
   if (!location.hash) location.hash = state.me ? (state.me.role === 'dispatcher' ? '#/home' : '#/operator') : '#/signin'
   draw()
 }

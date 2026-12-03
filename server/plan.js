@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import webpush from 'web-push'
 import { HttpError } from './errors.js'
 import { hashPassword } from './passwords.js'
 import { addDays, formatTime, hoursBetween, labelClock, labelTime, nowIso, parseTime } from './time.js'
@@ -964,13 +965,14 @@ export function moveToTeam(db, stopId, teamNo) {
   return getPlan(db, day.work_date, day.shift)
 }
 
-export function scheduleSwitch(db, stopId, input) {
+export async function scheduleSwitch(db, stopId, input) {
   const stop = mustStop(db, stopId)
   const day = db.prepare('SELECT * FROM days WHERE id = ?').get(stop.day_id)
   if (workBegun(stop)) throw new HttpError(400, 'Work has already begun on that site.')
   const fromTeam = stop.team_no || 1
   const seat = crewFor(db, stop.id).find((item) => item.operator_id === input.operatorId)
   if (!seat) throw new HttpError(400, 'That operator is not on this stop.')
+  let notice = ''
   db.exec('BEGIN')
   try {
     if (input.cancel) {
@@ -979,6 +981,7 @@ export function scheduleSwitch(db, stopId, input) {
       )
       if (!existing) throw new HttpError(400, 'That switch is not on this site.')
       db.prepare('DELETE FROM crew_switches WHERE id = ?').run(existing.id)
+      notice = 'The team switch is canceled.'
     } else {
       const when = parseTime(input.at)
       if (when == null) throw new HttpError(400, 'Enter the switch time.')
@@ -995,6 +998,7 @@ export function scheduleSwitch(db, stopId, input) {
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(
         randomUUID(), stop.day_id, stop.workflow, seat.operator_id, fromTeam, toTeam, when, seat.machine_id,
       )
+      notice = `Switch to team ${toTeam} at ${labelTime(when)}.`
     }
     applyTeamCrew(db, stop.day_id, stop.workflow)
     const message = conflictMessage(db, stop.day_id, stop.workflow)
@@ -1004,6 +1008,7 @@ export function scheduleSwitch(db, stopId, input) {
     db.exec('ROLLBACK')
     throw error
   }
+  if (notice && day.trigger_result === 'go') await notifyOperator(db, day, seat.operator_id, 'switch', notice)
   return getPlan(db, day.work_date, day.shift)
 }
 
@@ -1127,7 +1132,7 @@ export function runLong(db, stopId, minutes) {
   return stopsFor(db, stop.day_id).map((item) => publicStop(db, item))
 }
 
-export function switchSite(db, { stopId, operatorId, siteId, windowStart, reason }) {
+export async function switchSite(db, { stopId, operatorId, siteId, windowStart, reason }) {
   const stop = mustStop(db, stopId)
   const workflow = workflowById(stop.workflow)
   const site = db.prepare('SELECT * FROM sites WHERE id = ? AND active = 1').get(siteId)
@@ -1163,7 +1168,7 @@ export function switchSite(db, { stopId, operatorId, siteId, windowStart, reason
     const message = conflictMessage(db, stop.day_id, stop.workflow)
     if (message) throw new HttpError(400, message)
     const text = `Go. ${workflow.label} at ${site.name}. Start ${labelTime(start)}. ${reason || 'Plan changed.'}`.replace(/\s+/g, ' ').trim()
-    notifyOperator(db, day, operatorId, 'switch', text)
+    await notifyOperator(db, day, operatorId, 'switch', text)
     db.exec('COMMIT')
     return publicStop(db, mustStop(db, newId))
   } catch (error) {
@@ -1212,7 +1217,7 @@ export function copyPrevious(db, date, shift = 'morning') {
   return getPlan(db, date, shift)
 }
 
-export function pullTrigger(db, date, snowDisplay, shift = 'morning', decision) {
+export async function pullTrigger(db, date, snowDisplay, shift = 'morning', decision) {
   const settings = getSettings(db)
   const choice = decision === 'no_go' ? 'no_go' : decision === 'go' ? 'go' : ''
   if (!choice) throw new HttpError(400, 'Choose go or no-go.')
@@ -1232,7 +1237,7 @@ export function pullTrigger(db, date, snowDisplay, shift = 'morning', decision) 
   const messages = []
   if (choice === 'no_go') {
     const body = 'No-go. The shift is held.'
-    for (const operatorId of operators.keys()) messages.push(...notifyOperator(db, day, operatorId, 'hold', body))
+    for (const operatorId of operators.keys()) messages.push(...await notifyOperator(db, day, operatorId, 'hold', body))
     return { result: 'no_go', messages: messages.map(publicMessage) }
   }
   const ready = new Map()
@@ -1256,13 +1261,13 @@ export function pullTrigger(db, date, snowDisplay, shift = 'morning', decision) 
     }
   }
   for (const [operatorId, start] of ready) {
-    messages.push(...notifyOperator(db, day, operatorId, 'go', `It's a go. Get ready. Start ${labelTime(start)}.`))
+    messages.push(...await notifyOperator(db, day, operatorId, 'go', `It's a go. Get ready. Start ${labelTime(start)}.`))
   }
-  for (const hold of holds) messages.push(...notifyOperator(db, day, hold.operatorId, 'hold', hold.body))
+  for (const hold of holds) messages.push(...await notifyOperator(db, day, hold.operatorId, 'hold', hold.body))
   return { result: 'go', messages: messages.map(publicMessage) }
 }
 
-export function stopDay(db, date, shift = 'morning') {
+export async function stopDay(db, date, shift = 'morning') {
   shift = shiftOf(shift)
   const day = findDay(db, date, shift)
   if (!day) throw new HttpError(400, 'That day has no plan.')
@@ -1273,13 +1278,12 @@ export function stopDay(db, date, shift = 'morning') {
     for (const stop of stopsFor(db, day.id)) {
       for (const seat of crewFor(db, stop.id)) operators.add(seat.operator_id)
     }
-    for (const operatorId of operators) notifyOperator(db, day, operatorId, 'stop', 'Stop. The day is stopped.')
+    for (const operatorId of operators) await notifyOperator(db, day, operatorId, 'stop', 'Stop. The day is stopped.')
   }
   return getPlan(db, date, shift)
 }
 
-function notifyOperator(db, day, operatorId, kind, body) {
-  const operator = db.prepare('SELECT * FROM operators WHERE id = ?').get(operatorId)
+async function notifyOperator(db, day, operatorId, kind, body) {
   const user = db.prepare('SELECT * FROM users WHERE operator_id = ?').get(operatorId)
   const rows = []
   for (const channel of ['sms', 'push']) {
@@ -1289,7 +1293,42 @@ function notifyOperator(db, day, operatorId, kind, body) {
       VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0, ?)`).run(id, day?.id || null, user?.id || null, operatorId, channel, kind, body, nowIso())
     rows.push(db.prepare('SELECT * FROM messages WHERE id = ?').get(id))
   }
+  const push = rows.find((row) => row.channel === 'push')
+  if (push && await deliverPush(db, user?.id, { title: 'Kakwa dispatch', body })) {
+    db.prepare('UPDATE messages SET simulated = 0, delivered = 1 WHERE id = ?').run(push.id)
+    push.simulated = 0
+    push.delivered = 1
+  }
   return rows
+}
+
+async function deliverPush(db, userId, payload) {
+  if (!userId) return false
+  const subscriptions = db.prepare('SELECT * FROM push_subscriptions WHERE user_id = ?').all(userId)
+  if (!subscriptions.length) return false
+  if (process.env.KAKWA_PUSH_SINK === '1') return true
+  const rows = db.prepare('SELECT `key`, `value` FROM settings').all()
+  const raw = Object.fromEntries(rows.map((row) => [row.key, row.value]))
+  if (!raw.vapid_public || !raw.vapid_private) return false
+  webpush.setVapidDetails('mailto:dispatch@kakwa.example', raw.vapid_public, raw.vapid_private)
+  let delivered = false
+  for (const subscription of subscriptions) {
+    let keys = {}
+    try {
+      keys = JSON.parse(subscription.keys_json)
+    } catch {
+      keys = {}
+    }
+    try {
+      await webpush.sendNotification({ endpoint: subscription.endpoint, keys }, JSON.stringify(payload))
+      delivered = true
+    } catch (error) {
+      if (error.statusCode === 404 || error.statusCode === 410) {
+        db.prepare('DELETE FROM push_subscriptions WHERE id = ?').run(subscription.id)
+      }
+    }
+  }
+  return delivered
 }
 
 function publicMessage(row) {
@@ -1298,8 +1337,8 @@ function publicMessage(row) {
     channel: row.channel,
     kind: row.kind,
     body: row.body,
-    simulated: true,
-    delivered: false,
+    simulated: row.simulated === 1 || row.simulated === true,
+    delivered: row.delivered === 1 || row.delivered === true,
     createdAt: row.created_at,
     operatorId: row.operator_id,
   }
@@ -1316,7 +1355,20 @@ function maybeJobEdge(db, day, operator, kind, body) {
   return notifyOperator(db, day, operator.id, kind, body)
 }
 
-export function clock(db, { stopId, operatorId, edge }) {
+function moveBody(db, day, operatorId, stop) {
+  const rows = operatorStops(db, day.id, operatorId)
+  const index = rows.findIndex((item) => item.id === stop.id)
+  const next = rows.slice(index + 1).find((item) => !item.ended_at)
+  const here = siteName(db, stop.site_id)
+  if (!next) return `Job ended at ${here}. That is the list.`
+  const arrival = operatorArrival(db, next, operatorId)
+  const name = siteName(db, next.site_id)
+  const when = labelTime(arrival)
+  if (arrival > next.window_start) return `Move to ${name}. Join team ${next.team_no || 1} at ${when}.`
+  return `Move to ${name}. Start ${when}.`
+}
+
+export async function clock(db, { stopId, operatorId, edge }) {
   const stop = mustStop(db, stopId)
   const seat = crewFor(db, stop.id).find((item) => item.operator_id === operatorId)
   if (!seat) throw new HttpError(403, 'This stop is not on your list.')
@@ -1339,16 +1391,13 @@ export function clock(db, { stopId, operatorId, edge }) {
   db.prepare(`UPDATE tickets SET ${column} = ? WHERE id = ?`).run(stamp, ticket.id)
   if (column === 'clock_out' || column === 'clock_out_2') {
     db.prepare(`UPDATE stops SET status = 'done' WHERE id = ?`).run(stop.id)
+    const operator = db.prepare('SELECT * FROM operators WHERE id = ?').get(operatorId)
+    await maybeJobEdge(db, day, operator, 'job_end', moveBody(db, day, operatorId, stop))
   }
-  const operator = db.prepare('SELECT * FROM operators WHERE id = ?').get(operatorId)
-  const site = siteName(db, stop.site_id)
-  const kind = column.startsWith('clock_in') ? 'job_start' : 'job_end'
-  const body = column.startsWith('clock_in') ? `Job started at ${site}.` : `Job ended at ${site}.`
-  maybeJobEdge(db, day, operator, kind, body)
   return publicTicket(db, db.prepare('SELECT * FROM tickets WHERE id = ?').get(ticket.id))
 }
 
-export function startMeter(db, { stopId, operatorId, machineId, readings }) {
+export async function startMeter(db, { stopId, operatorId, machineId, readings }) {
   const stop = mustStop(db, stopId)
   const seat = crewFor(db, stop.id).find((item) => item.operator_id === operatorId)
   if (!seat) throw new HttpError(403, 'This stop is not on your list.')
@@ -1363,7 +1412,7 @@ export function startMeter(db, { stopId, operatorId, machineId, readings }) {
   const day = db.prepare('SELECT * FROM days WHERE id = ?').get(stop.day_id)
   let ticket = db.prepare('SELECT * FROM tickets WHERE day_id = ? AND site_id = ? AND workflow = ?').get(day.id, stop.site_id, stop.workflow)
   if (!ticket) {
-    clock(db, { stopId, operatorId, edge: 'in' })
+    await clock(db, { stopId, operatorId, edge: 'in' })
     ticket = db.prepare('SELECT * FROM tickets WHERE day_id = ? AND site_id = ? AND workflow = ?').get(day.id, stop.site_id, stop.workflow)
   }
   const created = []
@@ -1473,28 +1522,28 @@ export function setWeather(db, date, note, shift = 'morning') {
   return getPlan(db, date, shift).day
 }
 
-export function setSand(db, { stopId, operatorId, yards }) {
+export async function setSand(db, { stopId, operatorId, yards }) {
   const stop = mustStop(db, stopId)
   if (!crewFor(db, stop.id).some((seat) => seat.operator_id === operatorId)) throw new HttpError(403, 'This stop is not on your list.')
   if (!SAND_STEPS_YARDS.includes(Number(yards))) throw new HttpError(400, 'Pick a sand volume from the list.')
   const day = db.prepare('SELECT * FROM days WHERE id = ?').get(stop.day_id)
   let ticket = db.prepare('SELECT * FROM tickets WHERE day_id = ? AND site_id = ? AND workflow = ?').get(day.id, stop.site_id, stop.workflow)
   if (!ticket) {
-    clock(db, { stopId, operatorId, edge: 'in' })
+    await clock(db, { stopId, operatorId, edge: 'in' })
     ticket = db.prepare('SELECT * FROM tickets WHERE day_id = ? AND site_id = ? AND workflow = ?').get(day.id, stop.site_id, stop.workflow)
   }
   db.prepare('UPDATE tickets SET sand_yards = ? WHERE id = ?').run(Number(yards), ticket.id)
   return publicTicket(db, db.prepare('SELECT * FROM tickets WHERE id = ?').get(ticket.id))
 }
 
-export function addLoad(db, { stopId, operatorId }) {
+export async function addLoad(db, { stopId, operatorId }) {
   const stop = mustStop(db, stopId)
   if (stop.workflow !== 'hauling') throw new HttpError(400, 'Loads are counted on hauling stops.')
   if (!crewFor(db, stop.id).some((seat) => seat.operator_id === operatorId)) throw new HttpError(403, 'This stop is not on your list.')
   const day = db.prepare('SELECT * FROM days WHERE id = ?').get(stop.day_id)
   let ticket = db.prepare('SELECT * FROM tickets WHERE day_id = ? AND site_id = ? AND workflow = ?').get(day.id, stop.site_id, stop.workflow)
   if (!ticket) {
-    clock(db, { stopId, operatorId, edge: 'in' })
+    await clock(db, { stopId, operatorId, edge: 'in' })
     ticket = db.prepare('SELECT * FROM tickets WHERE day_id = ? AND site_id = ? AND workflow = ?').get(day.id, stop.site_id, stop.workflow)
   }
   db.prepare('UPDATE tickets SET loads = loads + 1 WHERE id = ?').run(ticket.id)
@@ -1868,13 +1917,13 @@ function seatFor(db, stopId, operatorId) {
   return seat
 }
 
-function closeOut(db, stop, operatorId, outcome) {
+async function closeOut(db, stop, operatorId, outcome) {
   const day = db.prepare('SELECT * FROM days WHERE id = ?').get(stop.day_id)
   const fresh = mustStop(db, stop.id)
   if (!fresh.ended_at) {
     const ticket = db.prepare('SELECT * FROM tickets WHERE day_id = ? AND site_id = ? AND workflow = ?').get(day.id, fresh.site_id, fresh.workflow)
     const edge = ticket?.clock_in && !ticket.clock_out ? 'out' : ticket?.clock_in_2 && !ticket.clock_out_2 ? 'out2' : ''
-    if (edge) clock(db, { stopId: fresh.id, operatorId, edge })
+    if (edge) await clock(db, { stopId: fresh.id, operatorId, edge })
     db.prepare('UPDATE stops SET ended_at = ?, outcome = ?, status = ? WHERE id = ?').run(
       nowIso(), outcome, outcome === 'partial' ? 'partial' : 'done', fresh.id,
     )
@@ -1884,7 +1933,7 @@ function closeOut(db, stop, operatorId, outcome) {
   return operatorPlan(db, operatorId, day.work_date, day.shift)
 }
 
-export function startVisit(db, { stopId, operatorId }) {
+export async function startVisit(db, { stopId, operatorId }) {
   const stop = mustStop(db, stopId)
   seatFor(db, stop.id, operatorId)
   const day = db.prepare('SELECT * FROM days WHERE id = ?').get(stop.day_id)
@@ -1897,12 +1946,12 @@ export function startVisit(db, { stopId, operatorId }) {
   if (open) throw new HttpError(400, 'Finish the open site first.')
   const ticket = db.prepare('SELECT * FROM tickets WHERE day_id = ? AND site_id = ? AND workflow = ?').get(day.id, stop.site_id, stop.workflow)
   const edge = !ticket?.clock_in ? 'in' : ticket.clock_out && !ticket.clock_in_2 ? 'in2' : ''
-  if (edge) clock(db, { stopId, operatorId, edge })
+  if (edge) await clock(db, { stopId, operatorId, edge })
   db.prepare('UPDATE stops SET started_at = ? WHERE id = ?').run(nowIso(), stop.id)
   return operatorPlan(db, operatorId, day.work_date, day.shift)
 }
 
-export function finishVisit(db, { stopId, operatorId, outcome, comment }) {
+export async function finishVisit(db, { stopId, operatorId, outcome, comment }) {
   if (outcome !== 'complete' && outcome !== 'partial') throw new HttpError(400, 'Say if the site is complete or partly done.')
   const stop = mustStop(db, stopId)
   const seat = seatFor(db, stop.id, operatorId)
@@ -1934,7 +1983,7 @@ export function finishVisit(db, { stopId, operatorId, outcome, comment }) {
   return closeOut(db, stop, operatorId, outcome)
 }
 
-export function closeVisit(db, { stopId, operatorId, readings }) {
+export async function closeVisit(db, { stopId, operatorId, readings }) {
   const stop = mustStop(db, stopId)
   seatFor(db, stop.id, operatorId)
   const day = db.prepare('SELECT * FROM days WHERE id = ?').get(stop.day_id)

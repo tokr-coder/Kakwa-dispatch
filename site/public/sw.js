@@ -13,6 +13,25 @@ self.addEventListener('fetch', (event) => {
 })
 
 self.addEventListener('push', (event) => {
-  const data = event.data ? event.data.json() : { title: 'Kakwa Dispatch', body: '' }
-  event.waitUntil(self.registration.showNotification(data.title || 'Kakwa Dispatch', { body: data.body || '' }))
+  let data = { title: 'Kakwa dispatch', body: '' }
+  if (event.data) {
+    try {
+      data = event.data.json()
+    } catch {
+      data = { title: 'Kakwa dispatch', body: event.data.text() }
+    }
+  }
+  event.waitUntil(self.registration.showNotification(data.title || 'Kakwa dispatch', {
+    body: data.body || '',
+    icon: './icon.svg',
+  }))
+})
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close()
+  event.waitUntil(self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clients) => {
+    const open = clients.find((client) => 'focus' in client)
+    if (open) return open.focus()
+    return self.clients.openWindow('./')
+  }))
 })
