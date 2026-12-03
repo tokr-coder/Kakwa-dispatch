@@ -1432,7 +1432,11 @@ export function breakdown(db, { stopId, operatorId, toMachineId, ending, startin
         db.prepare(`UPDATE machines SET ${stint.meter === 'hours' ? 'last_hours' : 'last_km'} = ? WHERE id = ?`).run(reading, from.id)
       }
     }
-    db.prepare('UPDATE crew SET machine_id = ? WHERE id = ?').run(to.id, seat.id)
+    db.prepare(`UPDATE crew SET machine_id = ?
+      WHERE operator_id = ? AND machine_id = ? AND stop_id IN (
+        SELECT id FROM stops WHERE day_id = ? AND ended_at IS NULL
+      )`).run(to.id, operatorId, from.id, day.id)
+    saveShift(db, day.id, operatorId, { machineId: to.id })
     const written = String(siteComment || '').trim()
     const text = `Breakdown — swap loader. ${seat.operator_label} moved from ${from.code} to ${to.code}. ${note || ''} ${written}`.replace(/\s+/g, ' ').trim()
     db.prepare('UPDATE stops SET driver_note = ? WHERE id = ?').run(text.slice(0, 280), stop.id)
@@ -1718,6 +1722,12 @@ function saveShift(db, dayId, operatorId, fields) {
 }
 
 function operatorMachine(db, dayId, operatorId) {
+  const open = db.prepare(`SELECT machines.* FROM crew
+    JOIN stops ON stops.id = crew.stop_id
+    JOIN machines ON machines.id = crew.machine_id
+    WHERE stops.day_id = ? AND crew.operator_id = ? AND stops.started_at IS NOT NULL AND stops.ended_at IS NULL
+    LIMIT 1`).get(dayId, operatorId)
+  if (open) return open
   return db.prepare(`SELECT machines.* FROM crew
     JOIN stops ON stops.id = crew.stop_id
     JOIN machines ON machines.id = crew.machine_id

@@ -1139,7 +1139,7 @@ function readingFields(machine, ending) {
   return hours + km
 }
 
-function workGlance(plan, brief) {
+function workGlance(plan, brief, machine) {
   const stop = (plan.stops || []).find((item) => item.id === brief.id) || {}
   const seat = (stop.crew || []).find((item) => item.operatorId === currentOperatorId())
   const started = stop.clockInLabel || stop.startedLabel || ''
@@ -1151,6 +1151,7 @@ function workGlance(plan, brief) {
     ${brief.isReturn || stop.isReturn ? '<p class="muted">Same site, coming back.</p>' : ''}
     <p><span class="muted">Hazards</span> ${esc(stop.hazards || 'None')}</p>
     <p><span class="muted">Notes</span> ${esc(stop.notes || 'None')}</p>
+    ${machine?.code ? `<p><span class="muted">Machine</span> ${esc(machine.code)}</p>` : ''}
     <p><span class="muted">Started</span> ${esc(started || '—')}</p>
     <p><span class="muted">Should end</span> ${esc(end || '—')}</p>
     ${leave}${job}
@@ -1240,7 +1241,7 @@ function wizardBody(plan) {
       state.commentFor = site.id
       state.siteComment = stop.driverNote || ''
     }
-    return `${workGlance(plan, site)}
+    return `${workGlance(plan, site, machine)}
       ${sand}${haul}
       <label class="field"><span>Comment</span><textarea data-site-comment data-stop="${esc(site.id)}">${esc(state.siteComment || '')}</textarea></label>
       <button type="button" class="primary done" data-act="finish-site" data-id="${esc(site.id)}" data-outcome="complete"><span class="tap-title">Done</span><span class="done-line">The site is complete</span></button>

@@ -902,6 +902,77 @@ test('a site comment is kept when the operator finishes, leaves it partly done, 
   assert.match(swap.payload.driverNote, /HT-2/)
 })
 
+test('a finished swap stays on the current site with the new machine', async () => {
+  const api = client()
+  await api('/api/auth/login', { method: 'POST', body: { email: 'dispatcher@kakwa.example', password: 'spruce-day-shift' } })
+  const operator = client()
+  await operator('/api/auth/login', { method: 'POST', body: { email: 'operator3@kakwa.example', password: 'operator-3-day' } })
+  const alone = addDays(today, 51)
+  const only = await api('/api/stops', { method: 'POST', body: {
+    date: alone, workflow: 'pushing', siteId: 'site-northgate', operatorIds: ['op-3'],
+  } })
+  assert.equal(only.status, 200, only.payload.error)
+  assert.equal((await api('/api/trigger', { method: 'POST', body: { date: alone, decision: 'go' } })).status, 200)
+  assert.equal((await operator('/api/operator/machine', { method: 'POST', body: { date: alone, machineId: 'ld-19' } })).status, 200)
+  assert.equal((await operator('/api/operator/start', { method: 'POST', body: { stopId: only.payload.stop.id } })).status, 200)
+  const opened = await operator('/api/meters/start', { method: 'POST', body: {
+    stopId: only.payload.stop.id, machineId: 'ld-19', readings: { hours: 1201 },
+  } })
+  assert.equal(opened.status, 200, opened.payload.error)
+  const swapped = await operator('/api/breakdown', { method: 'POST', body: {
+    stopId: only.payload.stop.id, toMachineId: 'ld-12', ending: { hours: 1202 }, starting: { hours: 1210.1 },
+  } })
+  assert.equal(swapped.status, 200, swapped.payload.error)
+  const stayed = await operator('/api/operator?date=' + alone)
+  assert.equal(stayed.payload.shiftStep.step, 'finish')
+  assert.equal(stayed.payload.shiftStep.machine.id, 'ld-12')
+  assert.equal(stayed.payload.shiftStep.site.id, only.payload.stop.id)
+  const repeat = await operator('/api/meters/start', { method: 'POST', body: {
+    stopId: only.payload.stop.id, machineId: 'ld-12', readings: { hours: 1205 },
+  } })
+  assert.equal(repeat.status, 400)
+  assert.match(repeat.payload.error, /open meter/)
+
+  const later = addDays(today, 52)
+  const first = await api('/api/stops', { method: 'POST', body: {
+    date: later, workflow: 'pushing', siteId: 'site-northgate', operatorIds: ['op-3'],
+  } })
+  const second = await api('/api/stops', { method: 'POST', body: {
+    date: later, workflow: 'pushing', siteId: 'site-pinnacle',
+  } })
+  assert.equal(first.status, 200, first.payload.error)
+  assert.equal(second.status, 200, second.payload.error)
+  assert.equal((await api('/api/trigger', { method: 'POST', body: { date: later, decision: 'go' } })).status, 200)
+  assert.equal((await operator('/api/operator/machine', { method: 'POST', body: { date: later, machineId: 'ld-19' } })).status, 200)
+  assert.equal((await operator('/api/operator/start', { method: 'POST', body: { stopId: first.payload.stop.id } })).status, 200)
+  assert.equal((await operator('/api/meters/start', { method: 'POST', body: {
+    stopId: first.payload.stop.id, machineId: 'ld-19', readings: { hours: 1202 },
+  } })).status, 200)
+  assert.equal((await operator('/api/operator/finish', { method: 'POST', body: {
+    stopId: first.payload.stop.id, outcome: 'complete', comment: '',
+  } })).status, 200)
+  assert.equal((await operator('/api/operator/close', { method: 'POST', body: {
+    stopId: first.payload.stop.id, readings: { hours: 1203 },
+  } })).status, 200)
+  assert.equal((await operator('/api/operator/start', { method: 'POST', body: { stopId: second.payload.stop.id } })).status, 200)
+  assert.equal((await operator('/api/meters/start', { method: 'POST', body: {
+    stopId: second.payload.stop.id, machineId: 'ld-19', readings: { hours: 1203 },
+  } })).status, 200)
+  const moved = await operator('/api/breakdown', { method: 'POST', body: {
+    stopId: second.payload.stop.id, toMachineId: 'ld-12', ending: { hours: 1204 }, starting: { hours: 1210.1 },
+  } })
+  assert.equal(moved.status, 200, moved.payload.error)
+  const onSite = await operator('/api/operator?date=' + later)
+  assert.equal(onSite.payload.shiftStep.step, 'finish')
+  assert.equal(onSite.payload.shiftStep.machine.code, 'LD-12')
+  assert.equal(onSite.payload.shiftStep.site.siteName.includes('Pinnacle'), true)
+  const plan = await api('/api/plan?date=' + later)
+  const doneSeat = plan.payload.stops.find((stop) => stop.id === first.payload.stop.id).crew[0]
+  const liveSeat = plan.payload.stops.find((stop) => stop.id === second.payload.stop.id).crew.find((seat) => seat.operatorId === 'op-3')
+  assert.equal(doneSeat.machineId, 'ld-19')
+  assert.equal(liveSeat.machineId, 'ld-12')
+})
+
 test('clear all plans keeps the catalog and accounts', async () => {
   const api = client()
   await api('/api/auth/login', { method: 'POST', body: { email: 'dispatcher@kakwa.example', password: 'spruce-day-shift' } })
