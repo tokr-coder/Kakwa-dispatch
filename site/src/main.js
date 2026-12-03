@@ -1290,6 +1290,19 @@ function currentOperatorId() {
   return state.me.role === 'operator' ? state.me.operatorId : state.actingAs
 }
 
+function readingMachine(machine, role) {
+  if (!machine) return ''
+  const leaving = role === 'leave'
+  const hours = machine.trackHours ? `<label class="field"><span>${leaving ? 'Ending' : 'Starting'} hours</span><input name="${leaving ? 'endHours' : 'startHours'}" type="number" step="0.1" ${leaving ? '' : `value="${esc(machine.lastHours ?? '')}"`}></label>` : ''
+  const km = machine.trackKm ? `<label class="field"><span>${leaving ? 'Ending' : 'Starting'} kilometers</span><input name="${leaving ? 'endKm' : 'startKm'}" type="number" step="0.1" ${leaving ? '' : `value="${esc(machine.lastKm ?? '')}"`}></label>` : ''
+  if (!hours && !km) return ''
+  return `<div class="reading-machine">
+    <p class="machine-code">${esc(machine.code)}</p>
+    <p class="muted">${leaving ? 'The machine you are leaving.' : 'The machine you are taking.'}</p>
+    ${hours}${km}
+  </div>`
+}
+
 async function breakdownScreen(stopId) {
   const operatorId = currentOperatorId()
   const plan = (await api(shiftQuery(`/api/operator?date=${state.date}&operatorId=${operatorId}`))).payload
@@ -1311,10 +1324,8 @@ async function breakdownScreen(stopId) {
     body: `${options.map((item) => `<button type="button" class="tap ${state.form.toMachineId === item.id ? 'is-on' : ''}" data-act="set-form" data-key="toMachineId" data-value="${item.id}"><span class="tap-title">${esc(item.code)}</span></button>`).join('')}
       <form class="stack" data-form="breakdown">
         <input type="hidden" name="stopId" value="${stopId}">
-        ${current?.trackHours ? '<label class="field"><span>Ending hours</span><input name="endHours" type="number" step="0.1"></label>' : ''}
-        ${current?.trackKm ? '<label class="field"><span>Ending kilometers</span><input name="endKm" type="number" step="0.1"></label>' : ''}
-        ${next?.trackHours ? `<label class="field"><span>Starting hours</span><input name="startHours" type="number" step="0.1" value="${esc(next.lastHours ?? '')}"></label>` : ''}
-        ${next?.trackKm ? `<label class="field"><span>Starting kilometers</span><input name="startKm" type="number" step="0.1" value="${esc(next.lastKm ?? '')}"></label>` : ''}
+        ${readingMachine(current, 'leave')}
+        ${readingMachine(next, 'take')}
         <label class="field"><span>Note</span><input name="note" value="Breakdown — swap loader"></label>
         <button class="primary" type="submit">Swap machine</button>
       </form>`,

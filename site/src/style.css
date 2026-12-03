@@ -217,6 +217,16 @@ body.signed-in .menu-btn { display: inline-flex; }
   line-height: 1.05;
 }
 .screen-h h1 { font-size: 2rem; overflow-wrap: anywhere; }
+.reading-machine { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.machine-code {
+  font-family: "Barlow Condensed", sans-serif;
+  font-size: 2rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  line-height: 1.05;
+  text-transform: uppercase;
+  overflow-wrap: anywhere;
+}
 .glance { display: flex; flex-direction: column; gap: 6px; min-width: 0; margin-bottom: 14px; }
 .glance p { overflow-wrap: anywhere; }
 .screen-h p, .card h2 { margin-top: 4px; }
