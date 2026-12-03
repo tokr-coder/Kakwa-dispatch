@@ -1197,7 +1197,8 @@ function operatorTimeline(plan, step) {
     const open = openTimelineId(nextId) === stop.id
     const done = Boolean(stop.endedAt)
     const name = stop.isReturn ? `Return · ${stop.siteName}` : stop.siteName
-    const when = done ? `Done · ${stop.startedLabel || '—'}–${stop.endedLabel || '—'}` : (stop.windowLabel || '')
+    const begin = stop.expectedStart || stop.windowStart
+    const when = done ? `Done · ${stop.startedLabel || '—'}–${stop.endedLabel || '—'}` : `${clockLabel(begin)}–${clockLabel(stop.windowEnd)}`
     const others = (stop.crew || []).filter((seat) => seat.operatorId !== me).map((seat) => seat.operatorLabel)
     return `<div class="timeline-stop">
       <button type="button" class="line-toggle" data-act="toggle-timeline" data-id="${esc(stop.id)}" data-next="${esc(nextId)}" aria-expanded="${open ? 'true' : 'false'}" aria-label="${esc(name)}, ${open ? 'hide' : 'show'} details">
@@ -1205,7 +1206,8 @@ function operatorTimeline(plan, step) {
         <span class="line-mark" aria-hidden="true">${open ? 'Hide' : 'Show'}</span>
       </button>
       ${open ? `<div class="line-card">
-        <p>Expected start ${esc(clockLabel(stop.windowStart))}</p>
+        <p>Expected start ${esc(clockLabel(stop.expectedStart || stop.windowStart))}</p>
+        ${stop.joinTeam ? `<p>Join team ${esc(stop.joinTeam)} at ${esc(clockLabel(stop.expectedStart))}</p>` : ''}
         <p>Expected end ${esc(clockLabel(stop.windowEnd))}</p>
         <p><span class="muted">Hazards</span> ${esc(stop.hazards || 'None')}</p>
         <p><span class="muted">Notes</span> ${esc(stop.notes || 'None')}</p>

@@ -1634,14 +1634,18 @@ export function operatorPlan(db, operatorId, date, shift = 'morning') {
       ? db.prepare('SELECT clock_in, clock_in_2 FROM tickets WHERE day_id = ? AND site_id = ? AND workflow = ?').get(day.id, stop.siteId, stop.workflow)
       : null
     const clockIn = stop.isReturn ? (stop.startedAt || ticket?.clock_in_2) : (stop.startedAt || ticket?.clock_in)
+    const join = joinedTeam(db, day, stop, operatorId)
     return {
       ...stop,
+      expectedStart: join ? formatTime(join.at_minute) : stop.windowStart,
+      joinTeam: join ? join.to_team : '',
       started: Boolean(clockIn),
       clockInLabel: labelClock(clockIn),
       startedLabel: labelClock(stop.startedAt),
       endedLabel: labelClock(stop.endedAt),
     }
   })
+  mine.sort((a, b) => (parseTime(a.expectedStart) ?? 0) - (parseTime(b.expectedStart) ?? 0) || (parseTime(a.windowStart) ?? 0) - (parseTime(b.windowStart) ?? 0))
   const operator = db.prepare('SELECT * FROM operators WHERE id = ?').get(operatorId)
   const machineChoices = day && day.trigger_result === 'go' && !day.stopped_at ? openMachines(db, day.id, operatorId, mine) : []
   return {
@@ -1757,11 +1761,26 @@ function siteBrief(db, stop) {
   }
 }
 
+function joinedTeam(db, day, stop, operatorId) {
+  if (!day) return null
+  const start = parseTime(stop.windowStart)
+  const end = parseTime(stop.windowEnd)
+  if (start == null || end == null) return null
+  return switchesFor(db, day.id, stop.workflow).find((change) => change.operator_id === operatorId && change.to_team === (stop.team || 1) && start < change.at_minute && change.at_minute < end) || null
+}
+
+function operatorArrival(db, stop, operatorId) {
+  const start = stop.window_start
+  const join = switchesFor(db, stop.day_id, stop.workflow).find((change) => change.operator_id === operatorId && change.to_team === (stop.team_no || 1) && start < change.at_minute && change.at_minute < stop.window_end)
+  return join ? join.at_minute : start
+}
+
 function operatorStops(db, dayId, operatorId) {
-  return db.prepare(`SELECT DISTINCT stops.* FROM stops
+  const rows = db.prepare(`SELECT DISTINCT stops.* FROM stops
     JOIN crew ON crew.stop_id = stops.id
     WHERE stops.day_id = ? AND crew.operator_id = ?
     ORDER BY stops.window_start, stops.sort_order`).all(dayId, operatorId)
+  return rows.sort((a, b) => operatorArrival(db, a, operatorId) - operatorArrival(db, b, operatorId) || a.window_start - b.window_start || a.sort_order - b.sort_order)
 }
 
 function describeShift(db, operatorId, day) {
