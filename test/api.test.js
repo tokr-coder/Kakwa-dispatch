@@ -839,6 +839,69 @@ test('a go is one get-ready message, and a bylaw hold names the site', async () 
   assert.match(holdNote[0].body, /Noise bylaw/)
 })
 
+test('a site comment is kept when the operator finishes, leaves it partly done, or reports a breakdown', async () => {
+  const api = client()
+  await api('/api/auth/login', { method: 'POST', body: { email: 'dispatcher@kakwa.example', password: 'spruce-day-shift' } })
+  const done = addDays(today, 48)
+  const finished = await api('/api/stops', { method: 'POST', body: {
+    date: done, workflow: 'hauling', siteId: 'site-horizon', operatorIds: ['op-7'],
+    travelMinutes: 20, loadMinutes: 15, unloadMinutes: 20,
+  } })
+  assert.equal(finished.status, 200, finished.payload.error)
+  const go = await api('/api/trigger', { method: 'POST', body: { date: done, decision: 'go' } })
+  assert.equal(go.status, 200, go.payload.error)
+  const operator = client()
+  await operator('/api/auth/login', { method: 'POST', body: { email: 'operator7@kakwa.example', password: 'operator-7-day' } })
+  const claimed = await operator('/api/operator/machine', { method: 'POST', body: { date: done, machineId: 'ht-2' } })
+  assert.equal(claimed.status, 200, claimed.payload.error)
+  const started = await operator('/api/operator/start', { method: 'POST', body: { stopId: finished.payload.stop.id } })
+  assert.equal(started.status, 200, started.payload.error)
+  const complete = await operator('/api/operator/finish', { method: 'POST', body: {
+    stopId: finished.payload.stop.id, outcome: 'complete', comment: 'Gate was iced',
+  } })
+  assert.equal(complete.status, 200, complete.payload.error)
+  const saved = await api('/api/plan?date=' + done)
+  const noted = saved.payload.stops.find((stop) => stop.id === finished.payload.stop.id)
+  assert.equal(noted.driverNote, 'Gate was iced')
+
+  const held = addDays(today, 49)
+  const partialStop = await api('/api/stops', { method: 'POST', body: {
+    date: held, workflow: 'hauling', siteId: 'site-pinnacle', operatorIds: ['op-6'],
+    travelMinutes: 20, loadMinutes: 15, unloadMinutes: 20,
+  } })
+  assert.equal(partialStop.status, 200, partialStop.payload.error)
+  await api('/api/trigger', { method: 'POST', body: { date: held, decision: 'go' } })
+  const other = client()
+  await other('/api/auth/login', { method: 'POST', body: { email: 'operator6@kakwa.example', password: 'operator-6-day' } })
+  await other('/api/operator/machine', { method: 'POST', body: { date: held, machineId: 'ht-2' } })
+  await other('/api/operator/start', { method: 'POST', body: { stopId: partialStop.payload.stop.id } })
+  const partial = await other('/api/operator/finish', { method: 'POST', body: {
+    stopId: partialStop.payload.stop.id, outcome: 'partial', comment: '',
+  } })
+  assert.equal(partial.status, 200, partial.payload.error)
+  const afterPartial = await api('/api/plan?date=' + held)
+  const open = afterPartial.payload.stops.find((stop) => stop.id === partialStop.payload.stop.id)
+  assert.equal(open.driverNote, '')
+  assert.equal(open.status, 'partial')
+
+  const broken = addDays(today, 50)
+  const swapStop = await api('/api/stops', { method: 'POST', body: {
+    date: broken, workflow: 'hauling', siteId: 'site-lakeland', operatorIds: ['op-7'],
+    travelMinutes: 20, loadMinutes: 15, unloadMinutes: 20,
+  } })
+  assert.equal(swapStop.status, 200, swapStop.payload.error)
+  await api('/api/trigger', { method: 'POST', body: { date: broken, decision: 'go' } })
+  await operator('/api/operator/machine', { method: 'POST', body: { date: broken, machineId: 'ht-2' } })
+  await operator('/api/operator/start', { method: 'POST', body: { stopId: swapStop.payload.stop.id } })
+  const swap = await operator('/api/breakdown', { method: 'POST', body: {
+    stopId: swapStop.payload.stop.id, toMachineId: 'ht-5', note: 'Breakdown — swap loader', siteComment: 'Hydraulic leak',
+    starting: { km: 1001 },
+  } })
+  assert.equal(swap.status, 200, swap.payload.error)
+  assert.match(swap.payload.driverNote, /Hydraulic leak/)
+  assert.match(swap.payload.driverNote, /HT-2/)
+})
+
 test('clear all plans keeps the catalog and accounts', async () => {
   const api = client()
   await api('/api/auth/login', { method: 'POST', body: { email: 'dispatcher@kakwa.example', password: 'spruce-day-shift' } })

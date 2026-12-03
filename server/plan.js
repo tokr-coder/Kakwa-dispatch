@@ -1406,7 +1406,7 @@ export function endMeter(db, { stopId, operatorId, machineId, readings }) {
   return publicTicket(db, db.prepare('SELECT * FROM tickets WHERE id = ?').get(ticket.id))
 }
 
-export function breakdown(db, { stopId, operatorId, toMachineId, ending, starting, note }) {
+export function breakdown(db, { stopId, operatorId, toMachineId, ending, starting, note, siteComment }) {
   const stop = mustStop(db, stopId)
   const seat = crewFor(db, stop.id).find((item) => item.operator_id === operatorId)
   if (!seat?.machine_id) throw new HttpError(400, 'Get into a machine before reporting a breakdown.')
@@ -1433,7 +1433,8 @@ export function breakdown(db, { stopId, operatorId, toMachineId, ending, startin
       }
     }
     db.prepare('UPDATE crew SET machine_id = ? WHERE id = ?').run(to.id, seat.id)
-    const text = `Breakdown — swap loader. ${seat.operator_label} moved from ${from.code} to ${to.code}. ${note || ''}`.trim()
+    const written = String(siteComment || '').trim()
+    const text = `Breakdown — swap loader. ${seat.operator_label} moved from ${from.code} to ${to.code}. ${note || ''} ${written}`.replace(/\s+/g, ' ').trim()
     db.prepare('UPDATE stops SET driver_note = ? WHERE id = ?').run(text.slice(0, 280), stop.id)
     if (ticket) {
       for (const meter of ['hours', 'km']) {
@@ -1872,10 +1873,18 @@ export function startVisit(db, { stopId, operatorId }) {
   return operatorPlan(db, operatorId, day.work_date, day.shift)
 }
 
-export function finishVisit(db, { stopId, operatorId, outcome }) {
+export function finishVisit(db, { stopId, operatorId, outcome, comment }) {
   if (outcome !== 'complete' && outcome !== 'partial') throw new HttpError(400, 'Say if the site is complete or partly done.')
   const stop = mustStop(db, stopId)
   const seat = seatFor(db, stop.id, operatorId)
+  if (comment !== undefined) {
+    const written = String(comment).slice(0, 280)
+    const current = stop.driver_note || ''
+    const next = current.startsWith('Breakdown —')
+      ? (written.trim() && !current.includes(written.trim()) ? `${current} ${written.trim()}` : current).slice(0, 280)
+      : written
+    db.prepare('UPDATE stops SET driver_note = ? WHERE id = ?').run(next, stop.id)
+  }
   const day = db.prepare('SELECT * FROM days WHERE id = ?').get(stop.day_id)
   if (stop.ended_at) {
     if (stop.outcome === 'partial') scheduleReturn(db, stop.id, { fromOperator: true })

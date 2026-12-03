@@ -387,6 +387,16 @@ body.signed-in .menu-btn { display: inline-flex; }
   font-size: 1.05rem;
   text-align: center;
 }
+.primary.done {
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 4px;
+  min-height: 64px;
+  padding: 12px 14px;
+  text-align: left;
+}
+.primary.done .done-line { font-weight: 400; color: #e7efe8; }
 .timeline { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .timeline-stop { min-width: 0; border: 1px solid var(--line); border-radius: 12px; background: white; overflow: hidden; }
 .line-toggle {

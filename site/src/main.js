@@ -20,6 +20,8 @@ const state = {
   form: {},
   triggerResult: null,
   holdNotice: false,
+  commentFor: '',
+  siteComment: '',
 }
 
 const screenEl = () => document.querySelector('#screen')
@@ -1233,11 +1235,17 @@ function wizardBody(plan) {
   if (step.step === 'finish' && site) {
     const sand = site.workflow === 'sanding' ? (state.catalog?.sandSteps || []).map((item) => `<button class="tap" type="button" data-act="set-sand" data-id="${esc(site.id)}" data-yards="${item.yards}"><span class="tap-title">${esc(item.label)}</span></button>`).join('') : ''
     const haul = site.workflow === 'hauling' ? `<button class="tap" type="button" data-act="add-load" data-id="${esc(site.id)}"><span class="tap-title">Add a load</span></button>` : ''
+    const stop = (plan.stops || []).find((item) => item.id === site.id) || {}
+    if (state.commentFor !== site.id) {
+      state.commentFor = site.id
+      state.siteComment = stop.driverNote || ''
+    }
     return `${workGlance(plan, site)}
       ${sand}${haul}
-      <button type="button" class="primary" data-act="finish-site" data-id="${esc(site.id)}" data-outcome="complete">The site is complete</button>
+      <label class="field"><span>Comment</span><textarea data-site-comment data-stop="${esc(site.id)}">${esc(state.siteComment || '')}</textarea></label>
+      <button type="button" class="primary done" data-act="finish-site" data-id="${esc(site.id)}" data-outcome="complete"><span class="tap-title">Done</span><span class="done-line">The site is complete</span></button>
       <button type="button" class="tap" data-act="finish-site" data-id="${esc(site.id)}" data-outcome="partial"><span class="tap-title">Partly done</span><span class="muted">It goes back on the plan later.</span></button>
-      <a class="tap" href="#/operator/breakdown/${esc(site.id)}"><span class="tap-title">Breakdown — swap machine</span></a>`
+      <button type="button" class="tap" data-act="open-breakdown" data-id="${esc(site.id)}"><span class="tap-title">Breakdown — swap machine</span></button>`
   }
   if (step.step === 'end-meter' && site && machine) {
     return `<form class="stack" data-form="end-reading">
@@ -1880,11 +1888,19 @@ const actions = {
     go('#/operator', 'Starting reading saved.')
   },
   async 'finish-site'(button) {
+    const comment = document.querySelector('[data-site-comment]')?.value ?? state.siteComment ?? ''
     const result = await api('/api/operator/finish', { method: 'POST', body: {
-      operatorId: currentOperatorId(), stopId: button.dataset.id, outcome: button.dataset.outcome,
+      operatorId: currentOperatorId(), stopId: button.dataset.id, outcome: button.dataset.outcome, comment,
     } })
     if (result.status !== 200) return fail(result.payload.error)
+    state.siteComment = ''
+    state.commentFor = ''
     go('#/operator', button.dataset.outcome === 'partial' ? 'Partly done. It goes back on the plan later.' : 'The site is complete.')
+  },
+  'open-breakdown'(button) {
+    state.siteComment = document.querySelector('[data-site-comment]')?.value ?? state.siteComment ?? ''
+    state.commentFor = button.dataset.id
+    go(`#/operator/breakdown/${button.dataset.id}`)
   },
   async 'end-reading'(data) {
     const result = await api('/api/operator/close', { method: 'POST', body: {
@@ -2031,6 +2047,7 @@ const actions = {
       ending: { hours: numberOrNull(data.endHours), km: numberOrNull(data.endKm) },
       starting: { hours: numberOrNull(data.startHours), km: numberOrNull(data.startKm) },
       note: data.note,
+      siteComment: state.siteComment || '',
     } })
     if (result.status !== 200) return fail(result.payload.error)
     go(`#/operator/stop/${data.stopId}`, 'Swap recorded. Nothing was sent.')
@@ -2058,7 +2075,13 @@ document.addEventListener('click', (event) => {
 
 document.addEventListener('input', (event) => {
   const input = event.target
-  if (!(input instanceof HTMLElement) || !input.dataset.window) return
+  if (!(input instanceof HTMLElement)) return
+  if (input.dataset.siteComment != null) {
+    state.siteComment = input.value
+    state.commentFor = input.dataset.stop || state.commentFor
+    return
+  }
+  if (!input.dataset.window) return
   syncWindow(input)
 })
 
