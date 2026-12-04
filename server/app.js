@@ -65,6 +65,7 @@ import {
   setSand,
   setWeather,
   startMeter,
+  startShift,
   startVisit,
   switchSite,
   updateStop,
@@ -245,6 +246,9 @@ async function route(db, method, url, body, user, token) {
   if (method === 'GET' && path === '/api/export/dispatcher') {
     return { csv: dispatcherCsv(db, url.searchParams.get('date') || '', url.searchParams.get('shift')), filename: 'dispatcher-export.csv' }
   }
+  if (method === 'POST' && path === '/api/operator/shift') {
+    return { body: startShift(db, { ...body, operatorId: actingOperator(user, body.operatorId) }) }
+  }
   if (method === 'POST' && path === '/api/operator/machine') {
     return { body: claimMachine(db, { ...body, operatorId: actingOperator(user, body.operatorId) }) }
   }
@@ -282,6 +286,10 @@ async function route(db, method, url, body, user, token) {
     return { body: setPreference(db, operatorId, body.notifyJobEdges) }
   }
   if (method === 'POST' && path === '/api/push/subscribe') {
+    if (body.off) {
+      db.prepare('DELETE FROM push_subscriptions WHERE user_id = ?').run(user.id)
+      return { body: { saved: false, on: false, notice: 'Notifications are off for this phone.' } }
+    }
     const id = body.endpoint
     if (!id) throw new HttpError(400, 'Missing push subscription.')
     const keys = JSON.stringify(body.keys || {})

@@ -232,6 +232,7 @@ const SCHEMA = [
   machine_id VARCHAR(64),
   pending_stop_id VARCHAR(64),
   pending_outcome VARCHAR(16),
+  shift_started INT NOT NULL DEFAULT 0,
   PRIMARY KEY (day_id, operator_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
   `CREATE TABLE IF NOT EXISTS push_subscriptions (
@@ -304,6 +305,13 @@ function migrate(db) {
   ).all().map((row) => row.name)
   if (crewColumns.length && !crewColumns.includes('release_at')) {
     db.exec('ALTER TABLE crew ADD COLUMN release_at INT NULL')
+  }
+  const shiftColumns = db.prepare(
+    `SELECT COLUMN_NAME AS name FROM information_schema.COLUMNS
+     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'operator_shifts'`,
+  ).all().map((row) => row.name)
+  if (shiftColumns.length && !shiftColumns.includes('shift_started')) {
+    db.exec('ALTER TABLE operator_shifts ADD COLUMN shift_started INT NOT NULL DEFAULT 0')
   }
   const groups = db.prepare('SELECT day_id, workflow, team_no FROM stops GROUP BY day_id, workflow, team_no').all()
   for (const group of groups) {

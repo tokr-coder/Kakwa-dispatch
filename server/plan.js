@@ -206,11 +206,14 @@ function applyTeamCrew(db, dayId, workflow) {
         members.set(change.operator_id, { operatorId: change.operator_id, machineId: change.machine_id, releaseAt: null })
       }
     }
+    const previous = crewFor(db, stop.id)
     db.prepare('DELETE FROM crew WHERE stop_id = ?').run(stop.id)
     let index = 1
     for (const member of members.values()) {
+      const kept = previous.find((seat) => seat.operator_id === member.operatorId)
+      const machineId = member.machineId || kept?.machine_id || null
       db.prepare('INSERT INTO crew (id, stop_id, operator_id, machine_id, sort_order, release_at) VALUES (?, ?, ?, ?, ?, ?)').run(
-        randomUUID(), stop.id, member.operatorId, member.machineId, index, member.releaseAt,
+        randomUUID(), stop.id, member.operatorId, machineId, index, member.releaseAt,
       )
       index += 1
     }
@@ -316,12 +319,24 @@ function handoffMinute(stop) {
 }
 
 function stepDuration(db, stop) {
+  if (stop.return_of) {
+    const span = stop.window_end - stop.window_start
+    if (span > 0) return span
+  }
   const site = db.prepare('SELECT * FROM sites WHERE id = ?').get(stop.site_id)
   return knownDuration(stop.workflow, site, {
     load: stop.load_minutes,
     travel: stop.travel_minutes,
     unload: stop.unload_minutes,
   })
+}
+
+function timeStillLeft(stop) {
+  const full = stop.window_end - stop.window_start
+  if (stop.release_at != null && stop.window_start < stop.release_at && stop.release_at < stop.window_end) {
+    return stop.window_end - stop.release_at
+  }
+  return full
 }
 
 function retimeFrom(db, dayId, workflow, fromSort, cursor, team = 1) {
@@ -657,6 +672,11 @@ export function updateStop(db, id, input) {
     }
     duration = knownDuration(workflow.id, site, { load, travel, unload })
   }
+  const submittedEnd = parseTime(input.windowEnd)
+  if (submittedEnd != null) {
+    if (submittedEnd <= existing.window_start) throw new HttpError(400, 'The end time has to be after the start.')
+    duration = submittedEnd - existing.window_start
+  }
   if (duration <= 0) throw new HttpError(400, 'The end time has to be after the start.')
   const releaseAt = input.releaseAt ? parseTime(input.releaseAt) : null
   if (input.releaseAt && releaseAt == null) throw new HttpError(400, 'Enter the leave time as HH:MM.')
@@ -666,7 +686,8 @@ export function updateStop(db, id, input) {
       fromSiteId, existing.window_start + duration, releaseAt, travel, load, unload, existing.id,
     )
     ensurePlanStart(db, day.id, existing.workflow)
-    retimeWorkflow(db, day.id, existing.workflow)
+    const fresh = mustStop(db, existing.id)
+    retimeFrom(db, day.id, existing.workflow, fresh.sort_order + 1, handoffMinute(fresh), fresh.team_no || 1)
     applyTeamCrew(db, day.id, existing.workflow)
     const message = conflictMessage(db, day.id, existing.workflow)
     if (message) throw new HttpError(400, message)
@@ -1746,7 +1767,7 @@ export function claimMachine(db, { date, shift, operatorId, machineId }) {
     JOIN stops ON stops.id = crew.stop_id
     WHERE stops.day_id = ? AND crew.operator_id = ? AND crew.machine_id = ?`).get(day.id, operatorId, machine.id)
   if (owned) {
-    saveShift(db, day.id, operatorId, { machineId: machine.id })
+    saveShift(db, day.id, operatorId, { machineId: machine.id, shiftStarted: true })
     return operatorPlan(db, operatorId, date, shift)
   }
   const seats = db.prepare(`SELECT crew.id, stops.workflow FROM crew
@@ -1755,7 +1776,17 @@ export function claimMachine(db, { date, shift, operatorId, machineId }) {
   const matching = seats.filter((seat) => MACHINE_TYPE[seat.workflow] === machine.type)
   if (!matching.length) throw new HttpError(400, `${machine.code} is not used for this work.`)
   for (const seat of matching) db.prepare('UPDATE crew SET machine_id = ? WHERE id = ?').run(machine.id, seat.id)
-  saveShift(db, day.id, operatorId, { machineId: machine.id })
+  saveShift(db, day.id, operatorId, { machineId: machine.id, shiftStarted: true })
+  return operatorPlan(db, operatorId, date, shift)
+}
+
+export function startShift(db, { date, shift, operatorId }) {
+  shift = shiftOf(shift)
+  const day = findDay(db, date, shift)
+  if (!day?.trigger_result) throw new HttpError(400, 'The day has not started.')
+  if (day.stopped_at) throw new HttpError(400, 'The day is stopped.')
+  if (!operatorStops(db, day.id, operatorId).length) throw new HttpError(400, 'Nothing is assigned.')
+  saveShift(db, day.id, operatorId, { shiftStarted: true })
   return operatorPlan(db, operatorId, date, shift)
 }
 
@@ -1764,13 +1795,14 @@ function saveShift(db, dayId, operatorId, fields) {
   const machineId = fields.machineId === undefined ? current?.machine_id || null : fields.machineId
   const pendingStopId = fields.pendingStopId === undefined ? current?.pending_stop_id || null : fields.pendingStopId
   const pendingOutcome = fields.pendingOutcome === undefined ? current?.pending_outcome || null : fields.pendingOutcome
+  const shiftStarted = fields.shiftStarted === undefined ? (current?.shift_started ? 1 : 0) : (fields.shiftStarted ? 1 : 0)
   if (!current) {
-    db.prepare(`INSERT INTO operator_shifts (day_id, operator_id, machine_id, pending_stop_id, pending_outcome)
-      VALUES (?, ?, ?, ?, ?)`).run(dayId, operatorId, machineId, pendingStopId, pendingOutcome)
+    db.prepare(`INSERT INTO operator_shifts (day_id, operator_id, machine_id, pending_stop_id, pending_outcome, shift_started)
+      VALUES (?, ?, ?, ?, ?, ?)`).run(dayId, operatorId, machineId, pendingStopId, pendingOutcome, shiftStarted)
     return
   }
-  db.prepare(`UPDATE operator_shifts SET machine_id = ?, pending_stop_id = ?, pending_outcome = ? WHERE day_id = ? AND operator_id = ?`).run(
-    machineId, pendingStopId, pendingOutcome, dayId, operatorId,
+  db.prepare(`UPDATE operator_shifts SET machine_id = ?, pending_stop_id = ?, pending_outcome = ?, shift_started = ? WHERE day_id = ? AND operator_id = ?`).run(
+    machineId, pendingStopId, pendingOutcome, shiftStarted, dayId, operatorId,
   )
 }
 
@@ -1781,11 +1813,15 @@ function operatorMachine(db, dayId, operatorId) {
     WHERE stops.day_id = ? AND crew.operator_id = ? AND stops.started_at IS NOT NULL AND stops.ended_at IS NULL
     LIMIT 1`).get(dayId, operatorId)
   if (open) return open
-  return db.prepare(`SELECT machines.* FROM crew
+  const assigned = db.prepare(`SELECT machines.* FROM crew
     JOIN stops ON stops.id = crew.stop_id
     JOIN machines ON machines.id = crew.machine_id
     WHERE stops.day_id = ? AND crew.operator_id = ?
     LIMIT 1`).get(dayId, operatorId)
+  if (assigned) return assigned
+  const saved = db.prepare('SELECT machine_id FROM operator_shifts WHERE day_id = ? AND operator_id = ?').get(dayId, operatorId)
+  if (!saved?.machine_id) return null
+  return db.prepare('SELECT * FROM machines WHERE id = ?').get(saved.machine_id)
 }
 
 function machineBrief(machine) {
@@ -1840,10 +1876,19 @@ function describeShift(db, operatorId, day) {
   const machine = operatorMachine(db, day.id, operatorId)
   const open = rows.find((stop) => stop.started_at && !stop.ended_at)
   if (day.stopped_at && !open) return { step: 'stopped', machine: machineBrief(machine), site: null, others: [] }
-  if (!saved.machine_id || !machine || saved.machine_id !== machine.id) {
-    return { step: 'machine', machine: machine ? machineBrief(machine) : null, site: null, others: [] }
+  if (!saved.shift_started && rows.length && !open) {
+    const upcoming = rows.filter((stop) => !stop.ended_at)
+    const first = upcoming[0] || rows[0]
+    const minute = first ? operatorArrival(db, first, operatorId) : null
+    return {
+      step: 'go',
+      startLabel: minute == null ? '' : labelTime(minute),
+      machine: null,
+      site: first ? siteBrief(db, first) : null,
+      others: upcoming.slice(1).map((stop) => siteBrief(db, stop)),
+    }
   }
-  if (open) {
+  if (open && machine) {
     const brief = siteBrief(db, open)
     const info = machineBrief(machine)
     if (saved.pending_stop_id === open.id && saved.pending_outcome) {
@@ -1855,6 +1900,9 @@ function describeShift(db, operatorId, day) {
       if (!reading) return { step: 'start-meter', machine: info, site: brief, others: [] }
     }
     return { step: 'finish', machine: info, site: brief, others: [] }
+  }
+  if (!saved.machine_id || !machine || saved.machine_id !== machine.id) {
+    return { step: 'machine', machine: machine ? machineBrief(machine) : null, site: null, others: [] }
   }
   if (day.stopped_at) return { step: 'stopped', machine: machineBrief(machine), site: null, others: [] }
   const waiting = rows.filter((stop) => !stop.started_at && !stop.ended_at)
@@ -1879,7 +1927,8 @@ export function scheduleReturn(db, stopId, { fromOperator = false } = {}) {
   const team = stop.team_no || 1
   const siblings = stopsOnTeam(db, day.id, stop.workflow, team)
   const last = siblings[siblings.length - 1]
-  const duration = stepDuration(db, stop)
+  const duration = timeStillLeft(stop)
+  if (duration <= 0) throw new HttpError(400, 'There is no time left to put back.')
   const start = handoffMinute(last)
   const id = randomUUID()
   db.exec('BEGIN')

@@ -45,6 +45,8 @@ async function api(path, { method = 'GET', body } = {}) {
 function go(hash, notice = '') {
   state.notice = notice
   state.holdNotice = Boolean(notice)
+  if (notice) state.toastText = ''
+  state.localActionAt = Date.now()
   if (location.hash === hash) draw()
   else location.hash = hash
 }
@@ -104,6 +106,82 @@ function siteById(id) {
   return state.catalog?.sites.find((site) => site.id === id)
 }
 
+function planStamp(plan) {
+  const day = plan?.day || {}
+  const stops = (plan?.stops || []).map((stop) => [
+    stop.id,
+    stop.windowStart,
+    stop.windowEnd,
+    stop.releaseAt,
+    stop.expectedStart,
+    stop.startedAt,
+    stop.endedAt,
+    stop.status,
+    (stop.crew || []).map((seat) => `${seat.operatorId}:${seat.machineId}`).join(','),
+  ].join('|')).join(';')
+  return `${day.triggerResult || ''}|${day.stoppedAt || ''}|${stops}`
+}
+
+function armToast() {
+  const text = state.error || state.notice || ''
+  if (!text) {
+    state.toastText = ''
+    clearTimeout(state.toastTimer)
+    state.toastTimer = 0
+    return
+  }
+  if (text === state.toastText) return
+  state.toastText = text
+  clearTimeout(state.toastTimer)
+  state.toastTimer = setTimeout(() => {
+    if ((state.error || state.notice) !== text) return
+    state.error = ''
+    state.notice = ''
+    state.toastText = ''
+    draw()
+  }, 4000)
+}
+
+function watchOperator() {
+  const { path } = pathOf()
+  const watching = state.me?.role === 'operator' && (path === '/operator' || path.startsWith('/operator/'))
+  if (!watching) {
+    clearInterval(state.pollTimer)
+    state.pollTimer = 0
+    return
+  }
+  if (state.pollTimer) return
+  state.pollTimer = setInterval(() => {
+    pollOperator().catch(() => {})
+  }, 4000)
+}
+
+async function pollOperator() {
+  if (state.polling || state.me?.role !== 'operator') return
+  const { path } = pathOf()
+  if (path !== '/operator' && !path.startsWith('/operator/')) return
+  state.polling = true
+  try {
+    const result = await api(shiftQuery(`/api/operator?date=${state.date}&operatorId=${state.me.operatorId}`))
+    if (result.status !== 200) return
+    const stamp = planStamp(result.payload)
+    const previous = state.planStamp
+    const step = result.payload.shiftStep?.step || ''
+    const changed = Boolean(previous) && previous !== stamp
+    state.planStamp = stamp
+    if (changed && Date.now() - (state.localActionAt || 0) > 2500 && !state.error) {
+      state.notice = 'The plan was updated.'
+      state.toastText = ''
+    }
+    if (changed || step !== state.shiftStep) {
+      state.shiftStep = step
+      await draw()
+    }
+  } finally {
+    state.polling = false
+  }
+}
+
 async function draw() {
   document.body.classList.toggle('signed-in', Boolean(state.me))
   renderMenu()
@@ -121,6 +199,8 @@ async function draw() {
   } catch (error) {
     screenEl().innerHTML = `<p class="banner">${esc(error.message || 'The screen could not load.')}</p>`
   }
+  armToast()
+  watchOperator()
 }
 
 async function render(path) {
@@ -493,7 +573,7 @@ function card(stop, index, stops, assigning, teams) {
   return `<li class="card">
     <p class="kicker">${esc(kicker)}</p>
     <h2><a href="#/stop/${stop.id}">${esc(title)}</a></h2>
-    <p class="muted">${stop.isReturn ? 'Same site, coming back. ' : ''}Start ${esc(stop.windowStart)} · End ${esc(stop.windowEnd)}${stop.releaseLabel ? ` · leave ${esc(stop.releaseLabel)}` : ''}</p>
+    <p class="muted">${stop.isReturn ? 'Same site, coming back. ' : ''}Start ${esc(clockLabel(stop.windowStart))} · End ${esc(clockLabel(stop.windowEnd))}${stop.releaseAt ? ` · leave ${esc(clockLabel(stop.releaseAt))}` : ''}</p>
     ${returnControl(stop)}
     ${stop.bylawWarning ? `<p class="banner">${esc(stop.bylawWarning)}</p>` : ''}
     ${tags(stop.tags)}
@@ -541,6 +621,7 @@ async function planningStop(stop, plan) {
       haulTag: site?.haulTag || 'off',
       planStart: stop.windowStart,
       planEnd: stop.windowEnd,
+      planMinutes: durationBetween(stop.windowStart, stop.windowEnd),
       planRelease: stop.releaseAt || '',
       fromSiteId: stop.fromSiteId || '',
       travelMinutes: stop.travelMinutes ?? 20,
@@ -568,8 +649,10 @@ async function planningStop(stop, plan) {
         <input type="hidden" name="siteId" value="${stop.siteId}">
         <input type="hidden" name="workflow" value="${stop.workflow}">
         <p class="kicker">This step</p>
-        <p>Start ${esc(stop.windowStart)}</p>
-        <p>End ${esc(stop.windowEnd)}</p>
+        <p>Start ${esc(clockLabel(stop.windowStart))}</p>
+        <input type="hidden" name="planStart" data-plan="start" value="${esc(form.planStart || stop.windowStart)}">
+        <label class="field"><span>End</span><input name="planEnd" type="time" data-plan="end" required value="${esc(form.planEnd || stop.windowEnd)}"></label>
+        <label class="field"><span>Duration (minutes)</span><input name="planMinutes" type="number" min="1" step="1" data-plan="duration" required value="${esc(form.planMinutes || durationBetween(stop.windowStart, form.planEnd || stop.windowEnd))}"></label>
         ${returnControl(stop)}
         ${stop.workflow === 'hauling' ? `<label class="field"><span>Load buffer, minutes</span><input name="loadMinutes" type="number" min="0" required value="${esc(form.loadMinutes)}"></label>
           <label class="field"><span>Travel, minutes</span><input name="travelMinutes" type="number" min="0" required value="${esc(form.travelMinutes)}"></label>
@@ -805,7 +888,7 @@ function confirmStep(workflow) {
   return screen({
     kicker: 'Confirm',
     title: site?.name || 'Confirm',
-    lede: `${draft.windowStart}–${draft.windowEnd}`,
+    lede: `${clockLabel(draft.windowStart)}–${clockLabel(draft.windowEnd)}`,
     back: confirmBack(workflow),
     body: `<div class="card"><p>${esc(people || 'Choose a crew for this team.')}</p>${draft.releaseAt ? `<p>Leave at ${esc(draft.releaseAt)}</p>` : ''}${pairingText(ids) ? `<p class="banner">${esc(pairingText(ids))}</p>` : ''}</div>
       <button class="primary" type="button" data-act="save-stop">Add to the plan</button>`,
@@ -844,6 +927,23 @@ function triggerLog(messages) {
 async function outbox() {
   const result = await api(shiftQuery('/api/messages?date=' + state.date))
   const messages = result.payload.messages || []
+  if (state.me.role === 'operator') {
+    const seen = new Set()
+    const notices = []
+    for (const message of messages) {
+      const key = `${message.kind}|${message.body}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      notices.push(message)
+    }
+    return screen({
+      kicker: 'Notices',
+      title: 'Messages',
+      lede: 'Notices sent to you.',
+      back: '#/operator',
+      body: notices.length ? notices.map((message) => `<article class="card"><p>${esc(message.body)}</p></article>`).join('') : '<p class="empty">No notices yet.</p>',
+    })
+  }
   return screen({
     kicker: 'Outbox',
     title: 'Messages',
@@ -1049,6 +1149,29 @@ function durationBetween(start, end) {
   return span
 }
 
+function syncPlanWindow(input) {
+  const form = input.form
+  if (!form) return
+  const start = form.querySelector('[data-plan="start"]')
+  const duration = form.querySelector('[data-plan="duration"]')
+  const end = form.querySelector('[data-plan="end"]')
+  if (!start || !duration || !end) return
+  const startMin = minutesOf(start.value)
+  if (!Number.isFinite(startMin)) return
+  if (input.dataset.plan === 'end') {
+    const endMin = minutesOf(end.value)
+    if (!Number.isFinite(endMin)) return
+    let span = endMin - startMin
+    if (span <= 0) span += 24 * 60
+    duration.value = String(span)
+  } else if (duration.value !== '') {
+    const span = Number(duration.value)
+    if (!Number.isFinite(span) || span < 0) return
+    end.value = formatMinutes(startMin + span)
+  }
+  captureForm()
+}
+
 function syncWindow(input) {
   const form = input.form
   if (!form) return
@@ -1128,7 +1251,8 @@ async function siteForm(id) {
   })
 }
 
-function account() {
+async function account() {
+  await refreshPushState()
   return screen({
     kicker: state.me.role,
     title: 'Account',
@@ -1139,7 +1263,7 @@ function account() {
         <button class="primary" type="submit">Save password</button>
       </form>
       <button class="tap" type="button" data-act="add-passkey"><span class="tap-title">Add a passkey</span></button>
-      <button class="tap" type="button" data-act="enable-push"><span class="tap-title">Allow notifications</span><span class="muted">Ask this phone to deliver notices.</span></button>
+      ${notificationToggle()}
       <button class="back" type="button" data-act="logout">Sign out</button>`,
   })
 }
@@ -1195,7 +1319,7 @@ function openTimelineId(nextId) {
   return state.timelineOpenId ?? nextId
 }
 
-function operatorTimeline(plan, step) {
+function operatorTimeline(plan, step, canStart) {
   const nextId = step.site?.id || ''
   const me = currentOperatorId()
   return `<div class="timeline">${plan.stops.map((stop) => {
@@ -1203,7 +1327,12 @@ function operatorTimeline(plan, step) {
     const done = Boolean(stop.endedAt)
     const name = stop.isReturn ? `Return · ${stop.siteName}` : stop.siteName
     const begin = stop.expectedStart || stop.windowStart
-    const when = done ? `Done · ${stop.startedLabel || '—'}–${stop.endedLabel || '—'}` : `${clockLabel(begin)}–${clockLabel(stop.windowEnd)}`
+    const leaveAt = stop.releaseAt
+    const when = done
+      ? `Done · ${stop.startedLabel || '—'}–${stop.endedLabel || '—'}`
+        : leaveAt
+        ? `${clockLabel(stop.windowStart)} · leave ${clockLabel(leaveAt)}`
+        : `${clockLabel(begin)}–${clockLabel(stop.windowEnd)}`
     const others = (stop.crew || []).filter((seat) => seat.operatorId !== me).map((seat) => seat.operatorLabel)
     return `<div class="timeline-stop">
       <button type="button" class="line-toggle" data-act="toggle-timeline" data-id="${esc(stop.id)}" data-next="${esc(nextId)}" aria-expanded="${open ? 'true' : 'false'}" aria-label="${esc(name)}, ${open ? 'hide' : 'show'} details">
@@ -1213,11 +1342,11 @@ function operatorTimeline(plan, step) {
       ${open ? `<div class="line-card">
         <p>Expected start ${esc(clockLabel(stop.expectedStart || stop.windowStart))}</p>
         ${stop.joinTeam ? `<p>Join team ${esc(stop.joinTeam)} at ${esc(clockLabel(stop.expectedStart))}</p>` : ''}
-        <p>Expected end ${esc(clockLabel(stop.windowEnd))}</p>
+        ${leaveAt ? `<p>Leave at ${esc(clockLabel(leaveAt))}</p>` : `<p>Expected end ${esc(clockLabel(stop.windowEnd))}</p>`}
         <p><span class="muted">Hazards</span> ${esc(stop.hazards || 'None')}</p>
         <p><span class="muted">Notes</span> ${esc(stop.notes || 'None')}</p>
         <p><span class="muted">With you</span> ${esc(others.length ? others.join(', ') : 'Just you')}</p>
-        ${done ? '' : `<button type="button" class="primary" data-act="start-site" data-id="${esc(stop.id)}" data-name="${esc(stop.siteName)}">Start ${esc(name)}</button>`}
+        ${done || !canStart ? '' : `<button type="button" class="primary" data-act="start-site" data-id="${esc(stop.id)}" data-name="${esc(stop.siteName)}">Start ${esc(name)}</button>`}
       </div>` : ''}
     </div>`
   }).join('')}</div>`
@@ -1228,23 +1357,36 @@ function wizardBody(plan) {
   const site = step.site
   const machine = step.machine
   if (step.step === 'stopped') return '<p class="banner">The day is stopped.</p>'
+  if (step.step === 'go') {
+    return `<p class="ok">It's a go. Start ${esc(step.startLabel)}.</p>
+      <button type="button" class="primary" data-act="start-shift">Start Shift</button>
+      <p class="kicker">The plan</p>
+      ${operatorTimeline(plan, step, false)}`
+  }
+  const planBelow = operatorTimeline(plan, step, step.step === 'start')
   if (step.step === 'machine') {
-    if (machine) return `<p>Confirm the machine you are using.</p><button type="button" class="tap" data-act="claim-machine" data-id="${esc(machine.id)}" data-code="${esc(machine.code)}"><span class="tap-title">${esc(machine.code)}</span></button>`
-    const groups = plan.machineChoices || []
-    if (!groups.length || groups.every((group) => !group.machines.length)) return '<p class="muted">No machine is free.</p>'
-    return groups.map((group) => group.machines.length
-      ? group.machines.map((item) => `<button type="button" class="tap" data-act="claim-machine" data-id="${esc(item.id)}" data-code="${esc(item.code)}"><span class="tap-title">${esc(item.code)}</span><span class="muted">${esc(group.label)}</span></button>`).join('')
-      : `<p class="muted">No ${esc(group.label.toLowerCase())} is free.</p>`).join('')
+    const picker = machine
+      ? `<p>Confirm the machine you are using.</p><button type="button" class="tap" data-act="claim-machine" data-id="${esc(machine.id)}" data-code="${esc(machine.code)}"><span class="tap-title">${esc(machine.code)}</span></button>`
+      : (() => {
+        const groups = plan.machineChoices || []
+        if (!groups.length || groups.every((group) => !group.machines.length)) return '<p class="muted">No machine is free.</p>'
+        return groups.map((group) => group.machines.length
+          ? group.machines.map((item) => `<button type="button" class="tap" data-act="claim-machine" data-id="${esc(item.id)}" data-code="${esc(item.code)}"><span class="tap-title">${esc(item.code)}</span><span class="muted">${esc(group.label)}</span></button>`).join('')
+          : `<p class="muted">No ${esc(group.label.toLowerCase())} is free.</p>`).join('')
+      })()
+    return `${picker}<p class="kicker">The plan</p>${planBelow}`
   }
   if (step.step === 'start' || step.step === 'done') {
-    return `${step.step === 'done' ? '<p class="ok">That is the list.</p>' : ''}${operatorTimeline(plan, step)}`
+    return `${step.step === 'done' ? '<p class="ok">That is the list.</p>' : ''}${planBelow}`
   }
   if (step.step === 'start-meter' && site && machine) {
     return `<form class="stack" data-form="start-reading">
         <input type="hidden" name="stopId" value="${esc(site.id)}"><input type="hidden" name="machineId" value="${esc(machine.id)}">
         ${readingFields(machine, false)}
         <button class="primary" type="submit">Confirm starting reading</button>
-      </form>`
+      </form>
+      <p class="kicker">The plan</p>
+      ${planBelow}`
   }
   if (step.step === 'finish' && site) {
     const sand = site.workflow === 'sanding' ? (state.catalog?.sandSteps || []).map((item) => `<button class="tap" type="button" data-act="set-sand" data-id="${esc(site.id)}" data-yards="${item.yards}"><span class="tap-title">${esc(item.label)}</span></button>`).join('') : ''
@@ -1259,14 +1401,18 @@ function wizardBody(plan) {
       <label class="field"><span>Comment</span><textarea data-site-comment data-stop="${esc(site.id)}">${esc(state.siteComment || '')}</textarea></label>
       <button type="button" class="primary done" data-act="finish-site" data-id="${esc(site.id)}" data-outcome="complete"><span class="tap-title">Done</span><span class="done-line">The site is complete</span></button>
       <button type="button" class="tap" data-act="finish-site" data-id="${esc(site.id)}" data-outcome="partial"><span class="tap-title">Partly done</span><span class="muted">It goes back on the plan later.</span></button>
-      <button type="button" class="tap" data-act="open-swap" data-id="${esc(site.id)}"><span class="tap-title">Swap machine</span></button>`
+      <button type="button" class="tap" data-act="open-swap" data-id="${esc(site.id)}"><span class="tap-title">Swap machine</span></button>
+      <p class="kicker">The plan</p>
+      ${planBelow}`
   }
   if (step.step === 'end-meter' && site && machine) {
     return `<form class="stack" data-form="end-reading">
         <input type="hidden" name="stopId" value="${esc(site.id)}"><input type="hidden" name="machineId" value="${esc(machine.id)}">
         ${readingFields(machine, true)}
         <button class="primary" type="submit">Save ending reading</button>
-      </form>`
+      </form>
+      <p class="kicker">The plan</p>
+      ${planBelow}`
   }
   return `${plan.day?.triggerResult ? '' : '<p class="muted">The day has not started.</p>'}
     ${plan.stops.map((stop) => `<p class="tap"><span class="tap-title">${esc(stop.isReturn ? `Return · ${stop.siteName}` : stop.siteName)}</span><span class="muted">${esc(stop.windowLabel)}</span></p>`).join('') || '<p class="empty">Nothing assigned.</p>'}
@@ -1287,16 +1433,19 @@ async function operatorHome() {
     })
   }
   const operatorId = currentOperatorId()
+  if (state.me.role === 'operator') await refreshPushState()
   const plan = (await api(shiftQuery(`/api/operator?date=${state.date}&operatorId=${operatorId}`))).payload
   const step = plan.shiftStep || { step: 'waiting' }
+  state.planStamp = planStamp(plan)
+  state.shiftStep = step.step
   const asDispatcher = state.me.role === 'dispatcher'
   const onSite = step.step === 'finish'
   return screen({
     kicker: onSite && !asDispatcher ? '' : plan.operator.label,
-    title: step.step === 'start' ? 'The plan' : stepTitle(step),
+    title: step.step === 'go' ? "It's a go" : step.step === 'start' ? 'The plan' : stepTitle(step),
     lede: step.step === 'start' && step.site?.isReturn ? 'Same site, coming back.' : '',
     back: asDispatcher ? '#/home' : '',
-    body: `${pushPrompt()}${asDispatcher ? whenControl() : ''}${wizardBody(plan)}${asDispatcher ? '<button class="back" type="button" data-act="clear-acting">Switch operator</button>' : ''}`,
+    body: `${notificationToggle()}${asDispatcher ? whenControl() : ''}${wizardBody(plan)}${asDispatcher ? '<button class="back" type="button" data-act="clear-acting">Switch operator</button>' : ''}`,
   })
 }
 
@@ -1349,7 +1498,8 @@ async function swapScreen(stopId) {
 function fail(message) {
   state.error = message || 'That did not work.'
   state.notice = ''
-  state.holdNotice = false
+  state.holdNotice = true
+  state.toastText = ''
   draw()
 }
 
@@ -1382,19 +1532,40 @@ function formatMinutes(total) {
   return `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`
 }
 
-function pushPrompt() {
-  if (state.me?.role !== 'operator' || typeof Notification === 'undefined') return ''
-  if (Notification.permission === 'granted') return ''
-  if (Notification.permission === 'denied') {
-    return '<p class="banner">Notifications are blocked on this phone. A notice stays in Messages and is not delivered here.</p>'
-  }
-  return '<button class="primary" type="button" data-act="enable-push">Allow notifications</button>'
+function notificationToggle() {
+  const on = Boolean(state.pushOn)
+  const blocked = typeof Notification !== 'undefined' && Notification.permission === 'denied'
+  return `<button type="button" class="toggle ${on ? 'is-on' : ''}" data-act="enable-push">Allow notifications ${on ? 'ON' : 'OFF'}</button>${blocked ? '<p class="muted">Notifications are blocked on this phone. A notice stays in Messages and is not delivered here.</p>' : ''}`
 }
 
 function askNotificationPermission() {
   if (typeof Notification === 'undefined') return Promise.resolve('unsupported')
   if (Notification.permission !== 'default') return Promise.resolve(Notification.permission)
   return Notification.requestPermission()
+}
+
+async function refreshPushState() {
+  if (typeof Notification === 'undefined' || !('serviceWorker' in navigator) || Notification.permission !== 'granted') {
+    state.pushOn = false
+    return
+  }
+  try {
+    const registration = await navigator.serviceWorker.getRegistration()
+    const subscription = registration ? await registration.pushManager.getSubscription() : null
+    state.pushOn = Boolean(subscription)
+  } catch {
+    state.pushOn = false
+  }
+}
+
+async function disablePush() {
+  if ('serviceWorker' in navigator) {
+    const registration = await navigator.serviceWorker.getRegistration()
+    const subscription = registration ? await registration.pushManager.getSubscription() : null
+    if (subscription) await subscription.unsubscribe()
+  }
+  await api('/api/push/subscribe', { method: 'POST', body: { off: true } })
+  state.pushOn = false
 }
 
 async function subscribePush() {
@@ -1410,7 +1581,8 @@ async function subscribePush() {
     applicationServerKey: vapidKey(catalog.settings.vapidPublic),
   })
   const result = await api('/api/push/subscribe', { method: 'POST', body: subscription.toJSON() })
-  return result.status === 200
+  state.pushOn = result.status === 200
+  return state.pushOn
 }
 
 function vapidKey(value) {
@@ -1919,6 +2091,13 @@ const actions = {
     state.plan = result.payload
     go('#/home', 'The day is stopped.')
   },
+  async 'start-shift'() {
+    const result = await api('/api/operator/shift', { method: 'POST', body: {
+      date: state.date, shift: state.shift, operatorId: currentOperatorId(),
+    } })
+    if (result.status !== 200) return fail(result.payload.error)
+    go('#/operator', 'Shift started.')
+  },
   async 'claim-machine'(button) {
     const result = await api('/api/operator/machine', { method: 'POST', body: {
       date: state.date, shift: state.shift, operatorId: currentOperatorId(), machineId: button.dataset.id,
@@ -2045,6 +2224,16 @@ const actions = {
     }
   },
   async 'enable-push'() {
+    await refreshPushState()
+    if (state.pushOn) {
+      try {
+        await disablePush()
+        go(location.hash || '#/account', 'Notifications are off.')
+      } catch {
+        fail('Notifications stayed on.')
+      }
+      return
+    }
     try {
       const choice = await askNotificationPermission()
       if (choice !== 'granted') return fail('Notifications are off. Nothing will be delivered to this phone.')
@@ -2144,6 +2333,7 @@ document.addEventListener('input', (event) => {
     state.commentFor = input.dataset.stop || state.commentFor
     return
   }
+  if (input.dataset.plan) syncPlanWindow(input)
   if (!input.dataset.window) return
   syncWindow(input)
 })
@@ -2162,6 +2352,7 @@ document.addEventListener('change', (event) => {
     if (end) end.textContent = placed?.end || ''
     return
   }
+  if (input.dataset.plan) syncPlanWindow(input)
   if (input.dataset.window) syncWindow(input)
   if (input.dataset.act === 'plan-start') {
     actions['plan-start'](input)
@@ -2222,6 +2413,7 @@ async function restoreSession() {
   if (state.me?.role === 'operator' && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
     subscribePush().catch(() => {})
   }
+  refreshPushState().catch(() => {})
   if (!location.hash) location.hash = state.me ? (state.me.role === 'dispatcher' ? '#/home' : '#/operator') : '#/signin'
   draw()
 }
