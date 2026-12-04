@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { after, before, test } from 'node:test'
 import { startServer } from '../server/app.js'
 import { openDatabase } from '../server/db.js'
-import { addDays, zonedDate } from '../server/time.js'
+import { addDays, zonedDate, zonedMinutes } from '../server/time.js'
 
 const db = openDatabase()
 const server = startServer(db, 0)
@@ -1329,4 +1329,98 @@ test('one operator finishing a shared site leaves the other there to close it ou
   const done = await api('/api/plan?date=' + date)
   const finished = done.payload.stops.find((stop) => stop.id === northgate)
   assert.notEqual(finished.endedAt, '')
+})
+
+test('ending the shared stop early still leaves the other operator on ending hours', async () => {
+  const api = client()
+  await api('/api/auth/login', { method: 'POST', body: { email: 'dispatcher@kakwa.example', password: 'spruce-day-shift' } })
+  const date = addDays(today, 61)
+  const catalog = await api('/api/catalog')
+  const hoursOf = (id) => catalog.payload.machines.find((machine) => machine.id === id).lastHours
+  const firstStart = hoursOf('ld-19')
+  const secondStart = hoursOf('ld-07')
+  const firstStop = await api('/api/stops', { method: 'POST', body: {
+    date, workflow: 'pushing', siteId: 'site-horizon', operatorIds: ['op-1', 'op-2'],
+  } })
+  assert.equal(firstStop.status, 200, firstStop.payload.error)
+  const secondStop = await api('/api/stops', { method: 'POST', body: {
+    date, workflow: 'pushing', siteId: 'site-cedar', operatorIds: ['op-1', 'op-2'],
+  } })
+  assert.equal(secondStop.status, 200, secondStop.payload.error)
+  const go = await api('/api/trigger', { method: 'POST', body: { date, decision: 'go', snow: 2 } })
+  assert.equal(go.payload.result, 'go')
+  db.prepare(`UPDATE meter_stints SET end_reading = start_reading, ended_at = ? WHERE operator_id IN ('op-1', 'op-2') AND end_reading IS NULL`).run(new Date().toISOString())
+  const first = client()
+  const second = client()
+  await first('/api/auth/login', { method: 'POST', body: { email: 'operator1@kakwa.example', password: 'operator-1-day' } })
+  await second('/api/auth/login', { method: 'POST', body: { email: 'operator2@kakwa.example', password: 'operator-2-day' } })
+  await first('/api/operator/shift', { method: 'POST', body: { date } })
+  await second('/api/operator/shift', { method: 'POST', body: { date } })
+  assert.equal((await first('/api/operator/machine', { method: 'POST', body: { date, machineId: 'ld-19' } })).status, 200)
+  assert.equal((await second('/api/operator/machine', { method: 'POST', body: { date, machineId: 'ld-07' } })).status, 200)
+  const horizon = firstStop.payload.stop.id
+  const cedar = secondStop.payload.stop.id
+  assert.equal((await first('/api/operator/start', { method: 'POST', body: { stopId: horizon } })).status, 200)
+  await second('/api/operator/start', { method: 'POST', body: { stopId: horizon } })
+  const firstReading = await first('/api/meters/start', { method: 'POST', body: { stopId: horizon, machineId: 'ld-19', readings: { hours: firstStart } } })
+  assert.equal(firstReading.status, 200, firstReading.payload.error)
+  const secondReading = await second('/api/meters/start', { method: 'POST', body: { stopId: horizon, machineId: 'ld-07', readings: { hours: secondStart } } })
+  assert.equal(secondReading.status, 200, secondReading.payload.error)
+  assert.equal((await first('/api/operator/finish', { method: 'POST', body: { stopId: horizon, outcome: 'complete' } })).payload.shiftStep.step, 'end-meter')
+  const closed = await first('/api/operator/close', { method: 'POST', body: { stopId: horizon, readings: { hours: firstStart + 0.4 } } })
+  assert.equal(closed.status, 200, closed.payload.error)
+  db.prepare('UPDATE stops SET ended_at = ?, status = ? WHERE id = ?').run(new Date().toISOString(), 'done', horizon)
+  const held = await second('/api/operator?date=' + date)
+  assert.equal(held.payload.shiftStep.step, 'end-meter', held.payload.shiftStep.step)
+  assert.equal(held.payload.shiftStep.site.id, horizon)
+  assert.equal(held.payload.shiftStep.site.siteName.includes('Horizon'), true)
+  assert.equal(held.payload.shiftStep.finishedBy.includes('Operator 1'), true)
+  const shown = held.payload.stops.find((stop) => stop.id === horizon)
+  assert.equal(shown.endedAt, '')
+  const blocked = await second('/api/meters/start', { method: 'POST', body: { stopId: cedar, machineId: 'ld-07', readings: { hours: secondStart } } })
+  assert.equal(blocked.status, 400)
+  assert.match(blocked.payload.error, /open meter|ending hours/i)
+  const follow = await second('/api/operator/close', { method: 'POST', body: { stopId: horizon, readings: { hours: secondStart + 0.4 } } })
+  assert.equal(follow.status, 200, follow.payload.error)
+  assert.notEqual(follow.payload.shiftStep.step, 'end-meter')
+  assert.equal(follow.payload.shiftStep.site.siteName.includes('Cedar'), true)
+  const started = await second('/api/operator/start', { method: 'POST', body: { stopId: follow.payload.shiftStep.site.id } })
+  assert.equal(started.status, 200, started.payload.error)
+  const reading = await second('/api/meters/start', { method: 'POST', body: {
+    stopId: follow.payload.shiftStep.site.id, machineId: 'ld-07', readings: { hours: secondStart + 0.4 },
+  } })
+  assert.equal(reading.status, 200, reading.payload.error)
+})
+
+test('a site past its planned finish tells the operator to move on', async () => {
+  const api = client()
+  await api('/api/auth/login', { method: 'POST', body: { email: 'dispatcher@kakwa.example', password: 'spruce-day-shift' } })
+  const date = today
+  const added = await api('/api/stops', { method: 'POST', body: {
+    date, shift: 'night', workflow: 'pushing', siteId: 'site-horizon', operatorIds: ['op-6'],
+  } })
+  assert.equal(added.status, 200, added.payload.error)
+  const minute = zonedMinutes()
+  const end = minute === 0 ? 0 : minute
+  const start = end > 0 ? end - 1 : 0
+  db.prepare('UPDATE stops SET window_start = ?, window_end = ? WHERE id = ?').run(start, end, added.payload.stop.id)
+  const go = await api('/api/trigger', { method: 'POST', body: { date, shift: 'night', decision: 'go', snow: 1 } })
+  assert.equal(go.payload.result, 'go')
+  const operator = client()
+  await operator('/api/auth/login', { method: 'POST', body: { email: 'operator6@kakwa.example', password: 'operator-6-day' } })
+  assert.equal((await operator('/api/operator/shift', { method: 'POST', body: { date, shift: 'night' } })).status, 200)
+  assert.equal((await operator('/api/operator/machine', { method: 'POST', body: { date, shift: 'night', machineId: 'ld-07' } })).status, 200)
+  const started = await operator('/api/operator/start', { method: 'POST', body: { stopId: added.payload.stop.id } })
+  assert.equal(started.status, 200, started.payload.error)
+  const due = await operator('/api/operator?date=' + date + '&shift=night')
+  assert.equal(due.payload.shiftStep.step, 'start-meter')
+  assert.match(due.payload.overdue.text, /It is time to move on\. Horizon School should be finished\./)
+  const logged = await api('/api/messages?date=' + date + '&shift=night')
+  const notices = logged.payload.messages.filter((message) => message.kind === 'overdue' && message.operatorId === 'op-6')
+  assert.equal(notices.length, 2)
+  const again = await operator('/api/operator?date=' + date + '&shift=night')
+  const loggedAgain = await api('/api/messages?date=' + date + '&shift=night')
+  const noticesAgain = loggedAgain.payload.messages.filter((message) => message.kind === 'overdue' && message.operatorId === 'op-6')
+  assert.equal(noticesAgain.length, notices.length)
+  assert.equal(again.payload.overdue.text, due.payload.overdue.text)
 })

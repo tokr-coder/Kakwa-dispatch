@@ -61,6 +61,17 @@ export function labelWhen(iso) {
   }).format(new Date(iso))
 }
 
+export function zonedMinutes(date = new Date()) {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: ZONE,
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(date)
+  const read = (type) => Number(parts.find((part) => part.type === type)?.value || 0)
+  return (read('hour') % 24) * 60 + read('minute')
+}
+
 export function nowIso() {
   return new Date().toISOString()
 }

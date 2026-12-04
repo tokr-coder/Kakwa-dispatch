@@ -22,6 +22,9 @@ const state = {
   holdNotice: false,
   commentFor: '',
   siteComment: '',
+  overdue: null,
+  overdueDismissed: '',
+  overdueTimer: 0,
 }
 
 const screenEl = () => document.querySelector('#screen')
@@ -69,7 +72,11 @@ function screen({ kicker, title, lede, back, body }) {
     : ''
   const toast = (kind, text) => `<div class="toast toast-${kind}" role="${kind === 'warn' ? 'alert' : 'status'}"><p>${esc(text)}</p><button type="button" data-act="dismiss-toast" data-kind="${kind}" aria-label="Dismiss">×</button></div>`
   const toasts = `${state.error ? toast('warn', state.error) : ''}${state.notice ? toast('ok', state.notice) : ''}`
+  const overdue = state.me?.role === 'operator' && state.overdue?.text && state.overdueDismissed !== state.overdue.stopId
+    ? `<div class="modal-back"><div class="modal" role="alertdialog" aria-modal="true" aria-labelledby="overdue-title"><p id="overdue-title">${esc(state.overdue.text)}</p><button type="button" class="primary" data-act="dismiss-overdue">OK</button></div></div>`
+    : ''
   return `${toasts ? `<div class="toasts">${toasts}</div>` : ''}
+    ${overdue}
     <section class="screen">
       ${back ? `<button type="button" class="back" data-go="${esc(back)}">Back</button>` : ''}
       ${heading}
@@ -142,6 +149,33 @@ function armToast() {
   }, 4000)
 }
 
+function applyOverdue(plan) {
+  clearTimeout(state.overdueTimer)
+  state.overdueTimer = 0
+  const due = plan?.overdue
+  if (due?.stopId && state.overdueDismissed === due.stopId) {
+    state.overdue = null
+    return
+  }
+  if (due?.text) {
+    state.overdue = due
+    return
+  }
+  state.overdue = null
+  const step = plan?.shiftStep
+  if (!step?.site?.id || !['start-meter', 'finish', 'end-meter'].includes(step.step)) return
+  if (step.finishAt == null || step.nowMinute == null) return
+  const wait = step.finishAt - step.nowMinute
+  if (wait <= 0) return
+  const stopId = step.site.id
+  const text = `It is time to move on. ${step.site.siteName} should be finished.`
+  state.overdueTimer = setTimeout(() => {
+    if (state.overdueDismissed === stopId) return
+    state.overdue = { stopId, text }
+    draw()
+  }, wait * 60000)
+}
+
 function watchOperator() {
   const { path } = pathOf()
   const watching = state.me?.role === 'operator' && (path === '/operator' || path.startsWith('/operator/'))
@@ -168,12 +202,14 @@ async function pollOperator() {
     const previous = state.planStamp
     const step = result.payload.shiftStep?.step || ''
     const changed = Boolean(previous) && previous !== stamp
+    const hadOverdue = state.overdue?.text || ''
     state.planStamp = stamp
+    applyOverdue(result.payload)
     if (changed && Date.now() - (state.localActionAt || 0) > 2500 && !state.error) {
       state.notice = 'The plan was updated.'
       state.toastText = ''
     }
-    if (changed || step !== state.shiftStep) {
+    if (changed || step !== state.shiftStep || hadOverdue !== (state.overdue?.text || '')) {
       state.shiftStep = step
       await draw()
     }
@@ -1332,6 +1368,7 @@ function operatorTimeline(plan, step, canStart) {
   return `<div class="timeline">${plan.stops.map((stop) => {
     const open = openTimelineId(nextId) === stop.id
     const done = Boolean(stop.endedAt)
+    const working = !done && stop.id === nextId && ['start-meter', 'finish', 'end-meter'].includes(step.step)
     const name = stop.isReturn ? `Return · ${stop.siteName}` : stop.siteName
     const begin = stop.expectedStart || stop.windowStart
     const leaveAt = stop.releaseAt
@@ -1341,9 +1378,9 @@ function operatorTimeline(plan, step, canStart) {
         ? `${clockLabel(stop.windowStart)} · leave ${clockLabel(leaveAt)}`
         : `${clockLabel(begin)}–${clockLabel(stop.windowEnd)}`
     const others = (stop.crew || []).filter((seat) => seat.operatorId !== me).map((seat) => seat.operatorLabel)
-    return `<div class="timeline-stop">
-      <button type="button" class="line-toggle" data-act="toggle-timeline" data-id="${esc(stop.id)}" data-next="${esc(nextId)}" aria-expanded="${open ? 'true' : 'false'}" aria-label="${esc(name)}, ${open ? 'hide' : 'show'} details">
-        <span class="line-copy"><span class="line-name">${esc(name)}</span><span class="line-when">${esc(when)}</span></span>
+    return `<div class="timeline-stop${working ? ' is-current' : ''}">
+      <button type="button" class="line-toggle" data-act="toggle-timeline" data-id="${esc(stop.id)}" data-next="${esc(nextId)}" aria-expanded="${open ? 'true' : 'false'}" aria-current="${working ? 'true' : 'false'}" aria-label="${esc(name)}, ${working ? 'current site, ' : ''}${open ? 'hide' : 'show'} details">
+        <span class="line-copy"><span class="line-name">${working ? '<span class="now">Now</span>' : ''}${esc(name)}</span><span class="line-when">${esc(when)}</span></span>
         <span class="line-mark" aria-hidden="true">${open ? 'Hide' : 'Show'}</span>
       </button>
       ${open ? `<div class="line-card">
@@ -1444,6 +1481,7 @@ async function operatorHome() {
   const step = plan.shiftStep || { step: 'waiting' }
   state.planStamp = planStamp(plan)
   state.shiftStep = step.step
+  applyOverdue(plan)
   const asDispatcher = state.me.role === 'dispatcher'
   const onSite = step.step === 'finish'
   return screen({
@@ -2187,6 +2225,11 @@ const actions = {
   'dismiss-toast'(button) {
     if (button.dataset.kind === 'warn') state.error = ''
     else state.notice = ''
+    draw()
+  },
+  'dismiss-overdue'() {
+    state.overdueDismissed = state.overdue?.stopId || state.overdueDismissed
+    state.overdue = null
     draw()
   },
   'toggle-plan-operator'(button) {
