@@ -150,6 +150,7 @@ const SCHEMA = [
   machine_id VARCHAR(64),
   sort_order INT NOT NULL,
   release_at INT,
+  closed_at VARCHAR(40),
   PRIMARY KEY (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
   `CREATE TABLE IF NOT EXISTS tickets (
@@ -305,6 +306,9 @@ function migrate(db) {
   ).all().map((row) => row.name)
   if (crewColumns.length && !crewColumns.includes('release_at')) {
     db.exec('ALTER TABLE crew ADD COLUMN release_at INT NULL')
+  }
+  if (crewColumns.length && !crewColumns.includes('closed_at')) {
+    db.exec('ALTER TABLE crew ADD COLUMN closed_at VARCHAR(40) NULL')
   }
   const shiftColumns = db.prepare(
     `SELECT COLUMN_NAME AS name FROM information_schema.COLUMNS

@@ -117,7 +117,7 @@ function planStamp(plan) {
     stop.startedAt,
     stop.endedAt,
     stop.status,
-    (stop.crew || []).map((seat) => `${seat.operatorId}:${seat.machineId}`).join(','),
+    (stop.crew || []).map((seat) => `${seat.operatorId}:${seat.machineId}:${seat.closedAt || ''}`).join(','),
   ].join('|')).join(';')
   return `${day.triggerResult || ''}|${day.stoppedAt || ''}|${stops}`
 }
@@ -1268,6 +1268,13 @@ async function account() {
   })
 }
 
+function closeOutNote(step) {
+  const names = step.finishedBy || []
+  if (!names.length) return ''
+  const who = names.length === 1 ? names[0] : `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`
+  return `<p class="banner">${esc(who)} already finished this site. You still need to close it out.</p>`
+}
+
 function readingFields(machine, ending) {
   const hours = machine?.trackHours ? `<label class="field"><span>${ending ? 'Ending' : 'Starting'} hours</span><input name="hours" type="number" step="0.1" required ${ending ? '' : `value="${esc(machine.lastHours ?? '')}"`}></label>` : ''
   const km = machine?.trackKm ? `<label class="field"><span>${ending ? 'Ending' : 'Starting'} kilometers</span><input name="km" type="number" step="0.1" required ${ending ? '' : `value="${esc(machine.lastKm ?? '')}"`}></label>` : ''
@@ -1380,7 +1387,7 @@ function wizardBody(plan) {
     return `${step.step === 'done' ? '<p class="ok">That is the list.</p>' : ''}${planBelow}`
   }
   if (step.step === 'start-meter' && site && machine) {
-    return `<form class="stack" data-form="start-reading">
+    return `${closeOutNote(step)}<form class="stack" data-form="start-reading">
         <input type="hidden" name="stopId" value="${esc(site.id)}"><input type="hidden" name="machineId" value="${esc(machine.id)}">
         ${readingFields(machine, false)}
         <button class="primary" type="submit">Confirm starting reading</button>
@@ -1396,7 +1403,7 @@ function wizardBody(plan) {
       state.commentFor = site.id
       state.siteComment = stop.driverNote || ''
     }
-    return `${workGlance(plan, site, machine)}
+    return `${closeOutNote(step)}${workGlance(plan, site, machine)}
       ${sand}${haul}
       <label class="field"><span>Comment</span><textarea data-site-comment data-stop="${esc(site.id)}">${esc(state.siteComment || '')}</textarea></label>
       <button type="button" class="primary done" data-act="finish-site" data-id="${esc(site.id)}" data-outcome="complete"><span class="tap-title">Done</span><span class="done-line">The site is complete</span></button>
@@ -1406,7 +1413,7 @@ function wizardBody(plan) {
       ${planBelow}`
   }
   if (step.step === 'end-meter' && site && machine) {
-    return `<form class="stack" data-form="end-reading">
+    return `${closeOutNote(step)}<form class="stack" data-form="end-reading">
         <input type="hidden" name="stopId" value="${esc(site.id)}"><input type="hidden" name="machineId" value="${esc(machine.id)}">
         ${readingFields(machine, true)}
         <button class="primary" type="submit">Save ending reading</button>
@@ -1441,7 +1448,9 @@ async function operatorHome() {
   const onSite = step.step === 'finish'
   return screen({
     kicker: onSite && !asDispatcher ? '' : plan.operator.label,
-    title: step.step === 'go' ? "It's a go" : step.step === 'start' ? 'The plan' : stepTitle(step),
+    title: step.finishedBy?.length && (step.step === 'end-meter' || step.step === 'finish' || step.step === 'start-meter')
+      ? (step.site?.siteName || 'This site')
+      : step.step === 'go' ? "It's a go" : step.step === 'start' ? 'The plan' : stepTitle(step),
     lede: step.step === 'start' && step.site?.isReturn ? 'Same site, coming back.' : '',
     back: asDispatcher ? '#/home' : '',
     body: `${asDispatcher ? whenControl() : ''}${wizardBody(plan)}${asDispatcher ? '<button class="back" type="button" data-act="clear-acting">Switch operator</button>' : ''}`,

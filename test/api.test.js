@@ -1250,3 +1250,83 @@ test('turning notifications off removes the phone subscription', async () => {
   const again = await operator('/api/push/subscribe', { method: 'POST', body: { endpoint, keys: { p256dh: 'test-key', auth: 'test-auth' } } })
   assert.equal(again.payload.saved, true)
 })
+
+test('one operator finishing a shared site leaves the other there to close it out', async () => {
+  const api = client()
+  await api('/api/auth/login', { method: 'POST', body: { email: 'dispatcher@kakwa.example', password: 'spruce-day-shift' } })
+  const date = addDays(today, 60)
+  const firstStop = await api('/api/stops', { method: 'POST', body: {
+    date, workflow: 'pushing', siteId: 'site-northgate', operatorIds: ['op-1', 'op-2'],
+  } })
+  assert.equal(firstStop.status, 200, firstStop.payload.error)
+  const secondStop = await api('/api/stops', { method: 'POST', body: {
+    date, workflow: 'pushing', siteId: 'site-pinnacle', operatorIds: ['op-1', 'op-2'],
+  } })
+  assert.equal(secondStop.status, 200, secondStop.payload.error)
+  const go = await api('/api/trigger', { method: 'POST', body: { date, decision: 'go', snow: 2 } })
+  assert.equal(go.payload.result, 'go')
+  const first = client()
+  const second = client()
+  await first('/api/auth/login', { method: 'POST', body: { email: 'operator1@kakwa.example', password: 'operator-1-day' } })
+  await second('/api/auth/login', { method: 'POST', body: { email: 'operator2@kakwa.example', password: 'operator-2-day' } })
+  await first('/api/operator/shift', { method: 'POST', body: { date } })
+  await second('/api/operator/shift', { method: 'POST', body: { date } })
+  const catalog = await api('/api/catalog')
+  const hoursOf = (id) => catalog.payload.machines.find((machine) => machine.id === id).lastHours
+  const firstStart = hoursOf('ld-19')
+  const secondStart = hoursOf('ld-12')
+  const claimedFirst = await first('/api/operator/machine', { method: 'POST', body: { date, machineId: 'ld-19' } })
+  assert.equal(claimedFirst.status, 200, claimedFirst.payload.error)
+  const claimedSecond = await second('/api/operator/machine', { method: 'POST', body: { date, machineId: 'ld-12' } })
+  assert.equal(claimedSecond.status, 200, claimedSecond.payload.error)
+  const northgate = claimedFirst.payload.shiftStep.site.id
+  const started = await first('/api/operator/start', { method: 'POST', body: { stopId: northgate } })
+  assert.equal(started.status, 200, started.payload.error)
+  await second('/api/operator/start', { method: 'POST', body: { stopId: northgate } })
+  const firstReading = await first('/api/meters/start', { method: 'POST', body: {
+    stopId: northgate, machineId: 'ld-19', readings: { hours: firstStart },
+  } })
+  assert.equal(firstReading.status, 200, firstReading.payload.error)
+  const secondReading = await second('/api/meters/start', { method: 'POST', body: {
+    stopId: northgate, machineId: 'ld-12', readings: { hours: secondStart },
+  } })
+  assert.equal(secondReading.status, 200, secondReading.payload.error)
+  const marked = await first('/api/operator/finish', { method: 'POST', body: { stopId: northgate, outcome: 'complete' } })
+  assert.equal(marked.payload.shiftStep.step, 'end-meter')
+  const closed = await first('/api/operator/close', { method: 'POST', body: {
+    stopId: northgate, readings: { hours: firstStart + 0.5 },
+  } })
+  assert.equal(closed.status, 200, closed.payload.error)
+  assert.equal(closed.payload.shiftStep.step, 'start')
+  assert.equal(closed.payload.shiftStep.site.siteName.includes('Pinnacle'), true)
+  const held = await second('/api/operator?date=' + date)
+  assert.equal(held.payload.shiftStep.step, 'end-meter')
+  assert.equal(held.payload.shiftStep.site.id, northgate)
+  assert.equal(held.payload.shiftStep.finishedBy.includes('Operator 1'), true)
+  const board = await api('/api/plan?date=' + date)
+  const shared = board.payload.stops.find((stop) => stop.id === northgate)
+  assert.equal(shared.endedAt, '')
+  const blocked = await second('/api/operator/start', { method: 'POST', body: { stopId: closed.payload.shiftStep.site.id } })
+  assert.equal(blocked.status, 400)
+  const moved = await first('/api/operator/start', { method: 'POST', body: { stopId: closed.payload.shiftStep.site.id } })
+  assert.equal(moved.status, 200, moved.payload.error)
+  const nextReading = await first('/api/meters/start', { method: 'POST', body: {
+    stopId: closed.payload.shiftStep.site.id, machineId: 'ld-19', readings: { hours: firstStart + 0.5 },
+  } })
+  assert.equal(nextReading.status, 200, nextReading.payload.error)
+  const still = await second('/api/operator?date=' + date)
+  assert.equal(still.payload.shiftStep.site.id, northgate)
+  const follow = await second('/api/operator/close', { method: 'POST', body: {
+    stopId: northgate, readings: { hours: secondStart + 0.5 },
+  } })
+  assert.equal(follow.status, 200, follow.payload.error)
+  assert.equal(follow.payload.shiftStep.step, 'start-meter')
+  assert.equal(follow.payload.shiftStep.site.siteName.includes('Pinnacle'), true)
+  const ownReading = await second('/api/meters/start', { method: 'POST', body: {
+    stopId: follow.payload.shiftStep.site.id, machineId: 'ld-12', readings: { hours: secondStart + 0.5 },
+  } })
+  assert.equal(ownReading.status, 200, ownReading.payload.error)
+  const done = await api('/api/plan?date=' + date)
+  const finished = done.payload.stops.find((stop) => stop.id === northgate)
+  assert.notEqual(finished.endedAt, '')
+})
