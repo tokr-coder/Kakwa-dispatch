@@ -1433,7 +1433,6 @@ async function operatorHome() {
     })
   }
   const operatorId = currentOperatorId()
-  if (state.me.role === 'operator') await refreshPushState()
   const plan = (await api(shiftQuery(`/api/operator?date=${state.date}&operatorId=${operatorId}`))).payload
   const step = plan.shiftStep || { step: 'waiting' }
   state.planStamp = planStamp(plan)
@@ -1445,7 +1444,7 @@ async function operatorHome() {
     title: step.step === 'go' ? "It's a go" : step.step === 'start' ? 'The plan' : stepTitle(step),
     lede: step.step === 'start' && step.site?.isReturn ? 'Same site, coming back.' : '',
     back: asDispatcher ? '#/home' : '',
-    body: `${notificationToggle()}${asDispatcher ? whenControl() : ''}${wizardBody(plan)}${asDispatcher ? '<button class="back" type="button" data-act="clear-acting">Switch operator</button>' : ''}`,
+    body: `${asDispatcher ? whenControl() : ''}${wizardBody(plan)}${asDispatcher ? '<button class="back" type="button" data-act="clear-acting">Switch operator</button>' : ''}`,
   })
 }
 
