@@ -1,5 +1,6 @@
 import './style.css'
 import { startAuthentication, startRegistration } from '@simplewebauthn/browser'
+import { chooseMoveNotice } from '../../shared/move-notice.js'
 
 const state = {
   me: null,
@@ -23,9 +24,18 @@ const state = {
   commentFor: '',
   siteComment: '',
   overdue: null,
-  overdueDismissed: '',
-  dueWatch: null,
+  dismissedNotices: [],
+  boundaries: [],
+  boundaryKey: '',
+  armedAt: 0,
+  hiddenAt: 0,
+  timerRegistered: '',
+  timerReason: '',
+  pollRegistered: '',
+  moveEval: null,
+  jobEdgeNotify: 'silent',
   moveTimer: 0,
+  pollTimer: 0,
 }
 
 const screenEl = () => document.querySelector('#screen')
@@ -146,45 +156,106 @@ function armToast() {
   }, 4000)
 }
 
-// Alberta keeps daylight time. This is UTC-6 all year, including December,
-// and does not follow a timezone database that returns to UTC-7 in winter.
-function mountainMinutes(date = new Date()) {
-  const wall = new Date(date.getTime() - 6 * 60 * 60 * 1000)
-  return wall.getUTCHours() * 60 + wall.getUTCMinutes()
+function noticeFromHash() {
+  const { path, params } = pathOf()
+  const notice = params.get('notice')
+  if (!notice || state.me?.role !== 'operator' || path !== '/operator') return
+  state.overdue = { stopId: `push:${notice}`, text: notice }
+  mountOverdue()
+  history.replaceState(null, '', '#/operator')
+}
+
+function operatorView() {
+  const { path } = pathOf()
+  return state.me?.role === 'operator' && (path === '/operator' || path.startsWith('/operator/'))
+}
+
+function boundaryKey(list) {
+  return (list || []).map((item) => `${item.id}@${item.epoch}`).join('|')
 }
 
 function rememberMove(plan) {
-  const step = plan?.shiftStep || {}
-  const sent = plan?.moveOn
-  if (sent?.stopId && sent.finishAt != null && !['waiting', 'stopped', 'done'].includes(step.step)) {
-    state.dueWatch = { stopId: sent.stopId, finishAt: Number(sent.finishAt), name: sent.siteName }
-  } else {
-    const stops = plan?.stops || []
-    const stop = stops.find((item) => item.id === step.site?.id)
-      || (['go', 'machine', 'start'].includes(step.step) ? stops.find((item) => !item.endedAt) : null)
-    const finishAt = stop ? minutesOf(stop.releaseAt || stop.windowEnd) : NaN
-    state.dueWatch = stop && !stop.endedAt && Number.isFinite(finishAt)
-      ? { stopId: stop.id, finishAt, name: stop.siteName }
-      : null
+  const list = plan?.boundaries || []
+  const key = boundaryKey(list)
+  state.jobEdgeNotify = plan?.settings?.jobEdgeNotify === 'notify' ? 'notify' : 'silent'
+  if (key !== state.boundaryKey) {
+    state.boundaryKey = key
+    state.boundaries = list
+    state.armedAt = Date.now()
+    armMoveTimer('plan')
   }
-  tickMoveOn()
+  evaluateMove('plan')
 }
 
-function tickMoveOn() {
-  const due = state.dueWatch
-  if (!due || !Number.isFinite(due.finishAt)) return
-  if (state.overdueDismissed === due.stopId || mountainMinutes() < due.finishAt) {
-    if (state.overdue?.stopId === due.stopId) state.overdue = null
+function evaluateMove(why) {
+  if (!operatorView()) return
+  const now = Date.now()
+  const visible = document.visibilityState !== 'hidden'
+  const dismissed = state.dismissedNotices
+  const decision = chooseMoveNotice({
+    boundaries: state.boundaries,
+    now,
+    armedAt: state.armedAt,
+    hiddenAt: state.hiddenAt,
+    visible,
+    dismissed,
+  })
+  state.moveEval = { now, decision, why }
+  const next = decision.next
+  console.log(`[move] checked=${new Date(now).toISOString()} trigger=${next ? new Date(next.epoch).toISOString() : 'none'} edmonton=${next?.iso || 'none'} fired=${Boolean(decision.fire)} why=${decision.reason}`)
+  if (decision.fire && state.overdue?.stopId !== decision.fire.id) {
+    state.overdue = { stopId: decision.fire.id, text: decision.fire.text }
     mountOverdue()
+  }
+  mountDebug()
+}
+
+function edmontonNowLabel(date = new Date()) {
+  const wall = new Date(date.getTime() - 6 * 60 * 60 * 1000)
+  const pad = (value) => String(value).padStart(2, '0')
+  return `${wall.getUTCFullYear()}-${pad(wall.getUTCMonth() + 1)}-${pad(wall.getUTCDate())} ${pad(wall.getUTCHours())}:${pad(wall.getUTCMinutes())}:${pad(wall.getUTCSeconds())}`
+}
+
+function mountDebug() {
+  if (!operatorView()) {
+    document.getElementById('move-debug')?.remove()
     return
   }
-  state.overdue = { stopId: due.stopId, text: `It is time to move on. ${due.name} should be finished.` }
-  mountOverdue()
+  let node = document.getElementById('move-debug')
+  if (!node) {
+    node = document.createElement('aside')
+    node.id = 'move-debug'
+    document.body.appendChild(node)
+  }
+  const now = new Date()
+  const decision = state.moveEval?.decision
+  const next = decision?.next
+  const permission = typeof Notification === 'undefined' ? 'unsupported' : Notification.permission
+  const reminders = state.jobEdgeNotify === 'notify' ? 'Notify' : 'Silent'
+  const lines = [
+    'Move debug (temporary)',
+    `App now local ${now.toString()}`,
+    `App now Edmonton ${edmontonNowLabel(now)}`,
+    `App now UTC ${now.toISOString()}`,
+    'Offset in use -06:00',
+    next
+      ? `Next trigger ${next.kind} ${next.iso} / UTC ${new Date(next.epoch).toISOString()}`
+      : 'Next trigger none',
+    `Timer interval 1s, registered ${state.timerRegistered || '—'} on ${state.timerReason || '—'}`,
+    `Poll interval 10s, registered ${state.pollRegistered || '—'}`,
+    'Re-register on plan change and focus',
+    `Channel in-app always on; OS ${permission}; push ${state.pushOn ? 'on' : 'off'}; reminders ${reminders}`,
+    `View operator ${state.me?.operatorId || '—'}`,
+    `Trigger operator ${next?.operatorId || decision?.fire?.operatorId || '—'}`,
+    `Last check ${decision?.reason || '—'} (${state.moveEval?.why || '—'})`,
+  ]
+  const text = lines.join('\n')
+  if (node.textContent !== text) node.textContent = text
 }
 
 function mountOverdue() {
   let node = document.getElementById('overdue')
-  const show = state.me?.role === 'operator' && state.overdue?.text && state.overdueDismissed !== state.overdue.stopId
+  const show = state.me?.role === 'operator' && state.overdue?.text && !state.dismissedNotices.includes(state.overdue.stopId)
   if (!show) {
     node?.remove()
     return
@@ -200,30 +271,53 @@ function mountOverdue() {
   if (title && title.textContent !== state.overdue.text) title.textContent = state.overdue.text
 }
 
+function armMoveTimer(reason) {
+  clearInterval(state.moveTimer)
+  state.timerReason = reason
+  state.timerRegistered = new Date().toISOString()
+  state.moveTimer = setInterval(() => evaluateMove('interval'), 1000)
+}
+
+function armPoll() {
+  clearInterval(state.pollTimer)
+  state.pollRegistered = new Date().toISOString()
+  state.pollTimer = setInterval(() => {
+    pollOperator().catch(() => {})
+  }, 10000)
+}
+
 function watchMove() {
-  const { path } = pathOf()
-  const watching = state.me?.role === 'operator' && (path === '/operator' || path.startsWith('/operator/'))
-  if (!watching) {
+  if (!operatorView()) {
     clearInterval(state.moveTimer)
     state.moveTimer = 0
+    document.getElementById('move-debug')?.remove()
     return
   }
-  if (state.moveTimer) return
-  state.moveTimer = setInterval(tickMoveOn, 1000)
+  if (!state.moveTimer) armMoveTimer(state.timerReason || 'load')
 }
 
 function watchOperator() {
-  const { path } = pathOf()
-  const watching = state.me?.role === 'operator' && (path === '/operator' || path.startsWith('/operator/'))
-  if (!watching) {
+  if (!operatorView()) {
     clearInterval(state.pollTimer)
     state.pollTimer = 0
     return
   }
-  if (state.pollTimer) return
-  state.pollTimer = setInterval(() => {
-    pollOperator().catch(() => {})
-  }, 4000)
+  if (!state.pollTimer) armPoll()
+}
+
+function onVisibility() {
+  if (!operatorView()) return
+  if (document.visibilityState === 'hidden') {
+    state.hiddenAt = Date.now()
+    evaluateMove('hidden')
+    return
+  }
+  armMoveTimer('focus')
+  armPoll()
+  pollOperator().catch(() => {}).finally(() => {
+    evaluateMove('focus')
+    state.hiddenAt = 0
+  })
 }
 
 async function pollOperator() {
@@ -274,8 +368,12 @@ async function draw() {
   armToast()
   watchOperator()
   watchMove()
+  noticeFromHash()
   mountOverdue()
+  mountDebug()
 }
+
+document.addEventListener('visibilitychange', onVisibility)
 
 async function render(path) {
   if (path === '/signin') return signin()
@@ -2266,9 +2364,10 @@ const actions = {
     draw()
   },
   'dismiss-overdue'() {
-    state.overdueDismissed = state.overdue?.stopId || state.overdueDismissed
+    const id = state.overdue?.stopId
+    if (id && !state.dismissedNotices.includes(id)) state.dismissedNotices.push(id)
     state.overdue = null
-    draw()
+    mountOverdue()
   },
   'toggle-plan-operator'(button) {
     captureForm()

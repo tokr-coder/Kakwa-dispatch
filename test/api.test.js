@@ -2,7 +2,9 @@ import assert from 'node:assert/strict'
 import { after, before, test } from 'node:test'
 import { startServer } from '../server/app.js'
 import { openDatabase } from '../server/db.js'
-import { addDays, labelClock, shiftMinute, shiftOrigin, zonedDate, zonedMinutes } from '../server/time.js'
+import { sweepMoveNotices } from '../server/plan.js'
+import { chooseMoveNotice } from '../shared/move-notice.js'
+import { addDays, edmontonInstant, edmontonStamp, labelClock, shiftMinute, shiftOrigin, zonedDate, zonedMinutes } from '../server/time.js'
 
 const db = openDatabase()
 const server = startServer(db, 0)
@@ -142,7 +144,9 @@ test('reorder leaves the bylaw warning on the card, and the trigger logs undeliv
   assert.equal(movedBack.status, 200, movedBack.payload.error)
   const low = await api('/api/trigger', { method: 'POST', body: { date, decision: 'no_go', snow: 0.5 } })
   assert.equal(low.payload.result, 'no_go')
-  assert.ok(low.payload.messages.every((message) => message.delivered === false && message.simulated === true))
+  assert.ok(low.payload.messages.every((message) => message.delivered === false))
+  assert.ok(low.payload.messages.filter((message) => message.channel === 'sms').every((message) => message.simulated === true))
+  assert.ok(low.payload.messages.filter((message) => message.channel === 'push').every((message) => message.simulated === false))
   assert.ok(low.payload.messages.every((message) => !/threshold/i.test(message.body)))
   const recorded = await api('/api/plan?date=' + date)
   assert.equal(recorded.payload.day.triggerResult, 'no_go')
@@ -189,7 +193,7 @@ test('meters, tickets, and exports keep one occurrence and hide internal fields 
   assert.ok(edge)
   assert.match(edge.body, /That is the list/)
   assert.equal(edge.delivered, false)
-  assert.equal(edge.simulated, true)
+  assert.equal(edge.simulated, false)
   const edgeText = noisy.payload.messages.find((message) => message.kind === 'job_end' && message.channel === 'sms')
   assert.equal(edgeText.simulated, true)
   assert.equal(edgeText.delivered, false)
@@ -1088,7 +1092,7 @@ test('notify tells an operator to move, and the go call stays separate', async (
     const move = noisy.payload.messages.find((message) => message.kind === 'job_end' && message.channel === 'push')
     assert.match(move.body, /Move to Pinnacle Industrial/)
     assert.equal(move.delivered, false)
-    assert.equal(move.simulated, true)
+    assert.equal(move.simulated, false)
     const text = noisy.payload.messages.find((message) => message.kind === 'job_end' && message.channel === 'sms')
     assert.equal(text.body, move.body)
     assert.equal(text.simulated, true)
@@ -1108,7 +1112,7 @@ test('a push is delivered only when the phone subscribed', async () => {
   assert.equal(held.status, 200, held.payload.error)
   const unread = held.payload.messages.filter((message) => message.channel === 'push')
   assert.ok(unread.length > 0)
-  assert.ok(unread.every((message) => message.delivered === false && message.simulated === true))
+  assert.ok(unread.every((message) => message.delivered === false && message.simulated === false))
   const operator = client()
   await operator('/api/auth/login', { method: 'POST', body: { email: 'operator6@kakwa.example', password: 'operator-6-day' } })
   const endpoint = 'https://example.com/kakwa-push-test'
@@ -1167,6 +1171,7 @@ test('a team switch is pushed even when move notices are silent', async () => {
     const note = log.payload.messages.find((message) => message.kind === 'switch' && message.channel === 'push' && message.operatorId === 'op-7')
     assert.equal(note.body, 'Switch to team 1 at 7:30 PM.')
     assert.equal(note.delivered, false)
+    assert.equal(note.simulated, false)
     const text = log.payload.messages.find((message) => message.kind === 'switch' && message.channel === 'sms' && message.operatorId === 'op-7')
     assert.equal(text.body, note.body)
     assert.equal(text.simulated, true)
@@ -1414,15 +1419,14 @@ test('a site past its planned finish tells the operator to move on', async () =>
   assert.equal(started.status, 200, started.payload.error)
   const due = await operator('/api/operator?date=' + date + '&shift=night')
   assert.equal(due.payload.shiftStep.step, 'start-meter')
-  assert.match(due.payload.overdue.text, /It is time to move on\. Horizon School should be finished\./)
+  const leave = due.payload.boundaries.find((item) => item.kind === 'leave')
+  assert.match(leave.text, /It is time to move on\. Horizon School should be finished\./)
+  assert.equal(due.payload.overdue, null)
   const logged = await api('/api/messages?date=' + date + '&shift=night')
-  const notices = logged.payload.messages.filter((message) => message.kind === 'overdue' && message.operatorId === 'op-6')
-  assert.equal(notices.length, 2)
+  const notices = logged.payload.messages.filter((message) => (message.kind === 'overdue' || message.kind === 'move') && message.operatorId === 'op-6')
+  assert.equal(notices.length, 0)
   const again = await operator('/api/operator?date=' + date + '&shift=night')
-  const loggedAgain = await api('/api/messages?date=' + date + '&shift=night')
-  const noticesAgain = loggedAgain.payload.messages.filter((message) => message.kind === 'overdue' && message.operatorId === 'op-6')
-  assert.equal(noticesAgain.length, notices.length)
-  assert.equal(again.payload.overdue.text, due.payload.overdue.text)
+  assert.equal(again.payload.boundaries.find((item) => item.kind === 'leave').text, leave.text)
 })
 
 test('winter clocks stay on UTC-6, including December', () => {
@@ -1435,6 +1439,12 @@ test('winter clocks stay on UTC-6, including December', () => {
   assert.equal(labelClock('2026-12-05T21:00:00.000Z'), '3:00 PM')
   assert.equal(zonedDate(new Date('2026-12-05T04:30:00Z')), '2026-12-04')
   assert.equal(zonedMinutes(new Date('2026-12-05T04:30:00Z')), 22 * 60 + 30)
+  const leave = edmontonInstant('2026-12-05', 12 * 60 + 48)
+  assert.equal(leave.toISOString(), '2026-12-05T18:48:00.000Z')
+  const stamp = edmontonStamp('2026-12-05', 12 * 60 + 48)
+  assert.equal(stamp.iso, '2026-12-05T12:48:00-06:00')
+  assert.equal(stamp.epoch, leave.getTime())
+  assert.equal(edmontonInstant('2026-12-05', 1470).toISOString(), edmontonInstant('2026-12-06', 30).toISOString())
 })
 
 test('starting a shared site leaves the other operator on Start Shift', async () => {
@@ -1492,8 +1502,10 @@ test('both operators still on the site are told to move on at UTC-6', async () =
   }
   const one = await first('/api/operator?date=' + date + '&shift=night')
   const two = await second('/api/operator?date=' + date + '&shift=night')
-  assert.match(one.payload.overdue.text, /It is time to move on\. Pinnacle/)
-  assert.equal(two.payload.overdue.text, one.payload.overdue.text)
+  const leave = one.payload.boundaries.find((item) => item.kind === 'leave')
+  assert.match(leave.text, /It is time to move on\. Pinnacle/)
+  assert.equal(two.payload.boundaries.find((item) => item.kind === 'leave').text, leave.text)
+  assert.equal(one.payload.overdue, null)
   assert.equal(one.payload.shiftStep.finishAt, minute)
 })
 
@@ -1521,8 +1533,11 @@ test('a go near the end tells signed-in operators to move on before they start t
   assert.equal(two.payload.shiftStep.step, 'go')
   assert.equal(one.payload.moveOn.finishAt, end)
   assert.equal(two.payload.moveOn.finishAt, end)
-  assert.match(one.payload.overdue.text, /It is time to move on\. Northgate/)
-  assert.equal(two.payload.overdue.text, one.payload.overdue.text)
+  const leave = one.payload.boundaries.find((item) => item.kind === 'leave')
+  assert.match(leave.text, /It is time to move on\. Northgate/)
+  assert.equal(leave.iso.endsWith('-06:00'), true)
+  assert.equal(two.payload.boundaries.find((item) => item.kind === 'leave').text, leave.text)
+  assert.equal(one.payload.overdue, null)
 })
 
 test('an operator plan keeps evening sites ahead of times after midnight', async () => {
@@ -1568,4 +1583,94 @@ test('an operator plan keeps evening sites ahead of times after midnight', async
     await api('/api/sites/site-cedar', { method: 'PATCH', body: cedar })
     await api('/api/sites/site-lakeland', { method: 'PATCH', body: lakeland })
   }
+})
+
+test('a move notice is pushed only inside the sweep window, and a wake does not backfill', async () => {
+  const api = client()
+  await api('/api/auth/login', { method: 'POST', body: { email: 'dispatcher@kakwa.example', password: 'spruce-day-shift' } })
+  const date = addDays(today, 65)
+  const added = await api('/api/stops', { method: 'POST', body: {
+    date, workflow: 'pushing', siteId: 'site-horizon', operatorIds: ['op-1'],
+  } })
+  assert.equal(added.status, 200, added.payload.error)
+  db.prepare('UPDATE stops SET window_start = ?, window_end = ? WHERE id = ?').run(8 * 60, 12 * 60 + 48, added.payload.stop.id)
+  const go = await api('/api/trigger', { method: 'POST', body: { date, decision: 'go' } })
+  assert.equal(go.status, 200, go.payload.error)
+  const epoch = edmontonInstant(date, 12 * 60 + 48).getTime()
+  const setNotify = (mode) => {
+    db.prepare('INSERT INTO settings (`key`, `value`) VALUES (\'job_edge_notify\', ?) ON DUPLICATE KEY UPDATE `value` = ?').run(mode, mode)
+  }
+  try {
+    setNotify('silent')
+    const quiet = await sweepMoveNotices(db, epoch + 500, epoch - 1000)
+    assert.equal(quiet.sent, 0)
+    assert.equal(quiet.skipped, false)
+    const gone = await api('/api/messages?date=' + date)
+    assert.equal(gone.payload.messages.filter((message) => message.kind === 'move').length, 0)
+    assert.ok(gone.payload.messages.some((message) => message.kind === 'go'))
+    setNotify('notify')
+    const slept = await sweepMoveNotices(db, epoch + 500, epoch - 120000)
+    assert.equal(slept.skipped, true)
+    assert.equal(slept.sent, 0)
+    const still = await api('/api/messages?date=' + date)
+    assert.equal(still.payload.messages.filter((message) => message.kind === 'move').length, 0)
+    const sent = await sweepMoveNotices(db, epoch + 500, epoch - 1000)
+    assert.equal(sent.skipped, false)
+    assert.equal(sent.sent, 2)
+    const logged = await api('/api/messages?date=' + date)
+    const push = logged.payload.messages.find((message) => message.kind === 'move' && message.channel === 'push' && message.operatorId === 'op-1')
+    const sms = logged.payload.messages.find((message) => message.kind === 'move' && message.channel === 'sms' && message.operatorId === 'op-1')
+    assert.match(push.body, /Horizon School should be finished/)
+    assert.equal(push.delivered, false)
+    assert.equal(push.simulated, false)
+    assert.equal(sms.simulated, true)
+    assert.equal(sms.delivered, false)
+    const again = await sweepMoveNotices(db, epoch + 500, epoch - 1000)
+    assert.equal(again.sent, 0)
+    const once = await api('/api/messages?date=' + date)
+    assert.equal(once.payload.messages.filter((message) => message.kind === 'move').length, 2)
+  } finally {
+    setNotify('silent')
+  }
+})
+
+test('the open operator view shows one fresh move notice and skips a stale burst', () => {
+  const boundary = (epoch, id, kind = 'leave') => ({ id, epoch, kind, text: id, operatorId: 'op-1' })
+  const now = 1_000_000
+  const waiting = chooseMoveNotice({
+    boundaries: [boundary(now + 5000, 'a')], now, armedAt: now - 1000, hiddenAt: 0, visible: true, dismissed: [],
+  })
+  assert.equal(waiting.reason, 'waiting')
+  assert.equal(waiting.fire, null)
+  const due = chooseMoveNotice({
+    boundaries: [boundary(now - 1000, 'a')], now, armedAt: now - 5000, hiddenAt: 0, visible: true, dismissed: [],
+  })
+  assert.equal(due.reason, 'on time')
+  assert.equal(due.fire.id, 'a')
+  const stale = chooseMoveNotice({
+    boundaries: [boundary(now - 60000, 'a')], now, armedAt: now - 1000, hiddenAt: 0, visible: true, dismissed: [],
+  })
+  assert.equal(stale.reason, 'stale')
+  assert.equal(stale.fire, null)
+  const refocus = chooseMoveNotice({
+    boundaries: [boundary(now - 30000, 'a')], now, armedAt: now - 60000, hiddenAt: now - 40000, visible: true, dismissed: [],
+  })
+  assert.equal(refocus.reason, 'refocus')
+  assert.equal(refocus.fire.id, 'a')
+  const batch = chooseMoveNotice({
+    boundaries: [boundary(now - 50000, 'a'), boundary(now - 20000, 'b')],
+    now, armedAt: now - 80000, hiddenAt: now - 70000, visible: true, dismissed: [],
+  })
+  assert.equal(batch.reason, 'expired batch')
+  assert.equal(batch.fire, null)
+  const hidden = chooseMoveNotice({
+    boundaries: [boundary(now - 1000, 'a')], now, armedAt: now - 5000, hiddenAt: 0, visible: false, dismissed: [],
+  })
+  assert.equal(hidden.reason, 'hidden')
+  const same = chooseMoveNotice({
+    boundaries: [boundary(now - 1000, 'start', 'start'), boundary(now - 1000, 'leave', 'leave')],
+    now, armedAt: now - 5000, hiddenAt: 0, visible: true, dismissed: [],
+  })
+  assert.equal(same.reason, 'on time')
+  assert.equal(same.fire.id, 'leave')
 })

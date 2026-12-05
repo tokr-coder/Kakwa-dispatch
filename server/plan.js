@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import webpush from 'web-push'
 import { HttpError } from './errors.js'
 import { hashPassword } from './passwords.js'
-import { addDays, formatTime, hoursBetween, labelClock, labelTime, nowIso, parseTime, shiftMinute, shiftOrigin, zonedDate, zonedMinutes } from './time.js'
+import { addDays, edmontonStamp, formatTime, hoursBetween, labelClock, labelTime, nowIso, parseTime, shiftMinute, shiftOrigin, zonedDate, zonedMinutes } from './time.js'
 import { formatMeasure, fromDisplay, SAND_STEPS_YARDS, toDisplay, unitLabel, unitsOf } from './units.js'
 import { workflowById, workflows } from './workflows.js'
 
@@ -1308,17 +1308,19 @@ export async function stopDay(db, date, shift = 'morning') {
 async function notifyOperator(db, day, operatorId, kind, body) {
   const user = db.prepare('SELECT * FROM users WHERE operator_id = ?').get(operatorId)
   const rows = []
+  const payload = { title: 'Kakwa dispatch', body, url: './#/operator' }
+  if (kind === 'move') payload.tag = 'kakwa-move'
   for (const channel of ['sms', 'push']) {
     const id = randomUUID()
+    const simulated = channel === 'sms' ? 1 : 0
     db.prepare(`INSERT INTO messages
       (id, day_id, user_id, operator_id, channel, kind, body, simulated, delivered, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0, ?)`).run(id, day?.id || null, user?.id || null, operatorId, channel, kind, body, nowIso())
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`).run(id, day?.id || null, user?.id || null, operatorId, channel, kind, body, simulated, nowIso())
     rows.push(db.prepare('SELECT * FROM messages WHERE id = ?').get(id))
   }
   const push = rows.find((row) => row.channel === 'push')
-  if (push && await deliverPush(db, user?.id, { title: 'Kakwa dispatch', body })) {
-    db.prepare('UPDATE messages SET simulated = 0, delivered = 1 WHERE id = ?').run(push.id)
-    push.simulated = 0
+  if (push && await deliverPush(db, user?.id, payload)) {
+    db.prepare('UPDATE messages SET delivered = 1 WHERE id = ?').run(push.id)
     push.delivered = 1
   }
   return rows
@@ -1727,14 +1729,22 @@ export function operatorPlan(db, operatorId, date, shift = 'morning') {
   const machineChoices = day && day.trigger_result === 'go' && !day.stopped_at ? openMachines(db, day.id, operatorId, mine) : []
   const shiftStep = describeShift(db, operatorId, day)
   noteFinish(db, day, operatorId, shiftStep)
+  const boundaries = day ? operatorBoundaries(db, day, operatorId) : []
   const moveOn = moveTarget(db, day, operatorId, shiftStep)
+  const leave = moveOn && boundaries.find((item) => item.stopId === moveOn.stopId && item.kind === 'leave')
+  if (leave) {
+    moveOn.epoch = leave.epoch
+    moveOn.iso = leave.iso
+    moveOn.text = leave.text
+  }
   return {
     ...plan,
     stops: mine,
     needsMachine: machineChoices.length > 0,
     machineChoices,
     moveOn,
-    overdue: noteOverdue(db, day, operatorId, moveOn),
+    boundaries,
+    overdue: null,
     shiftStep,
     operator: {
       id: operator.id,
@@ -2083,13 +2093,77 @@ function noteFinish(db, day, operatorId, step) {
   step.nowMinute = zonedMinutes()
 }
 
-function noteOverdue(db, day, operatorId, moveOn) {
-  if (!day || day.work_date !== zonedDate() || day.stopped_at || !moveOn) return null
-  if (zonedMinutes() < moveOn.finishAt) return null
-  const text = `It is time to move on. ${moveOn.siteName} should be finished.`
-  const already = db.prepare(`SELECT id FROM messages WHERE day_id = ? AND operator_id = ? AND kind = 'overdue' AND body = ? LIMIT 1`).get(day.id, operatorId, text)
-  if (!already) void notifyOperator(db, day, operatorId, 'overdue', text)
-  return { stopId: moveOn.stopId, text }
+function operatorBoundaries(db, day, operatorId) {
+  if (!day || day.stopped_at || day.trigger_result !== 'go') return []
+  const rows = operatorStops(db, day.id, operatorId)
+  const list = []
+  for (let index = 0; index < rows.length; index += 1) {
+    const stop = rows[index]
+    if (stop.ended_at) continue
+    const seat = crewFor(db, stop.id).find((item) => item.operator_id === operatorId)
+    const stint = openStint(db, day.id, operatorId)
+    const owes = stint && (stint.stop_id === stop.id || (stint.site_id === stop.site_id && stint.workflow === stop.workflow))
+    if (seat?.closed_at && !owes) continue
+    const name = siteName(db, stop.site_id)
+    const next = rows.slice(index + 1).find((item) => !item.ended_at)
+    const nextName = next ? siteName(db, next.site_id) : ''
+    if (!stop.started_at && stop.window_start != null) {
+      const stamp = edmontonStamp(day.work_date, stop.window_start)
+      list.push({
+        id: `${stop.id}:start`,
+        stopId: stop.id,
+        operatorId,
+        kind: 'start',
+        siteName: name,
+        atMinute: stop.window_start,
+        epoch: stamp.epoch,
+        iso: stamp.iso,
+        text: `It is time to move on. ${name} is starting.`,
+      })
+    }
+    const finishAt = cardFinish(stop)
+    if (finishAt == null) continue
+    const stamp = edmontonStamp(day.work_date, finishAt)
+    list.push({
+      id: `${stop.id}:leave`,
+      stopId: stop.id,
+      operatorId,
+      kind: 'leave',
+      siteName: name,
+      atMinute: finishAt,
+      epoch: stamp.epoch,
+      iso: stamp.iso,
+      text: nextName
+        ? `It is time to move on. Move to ${nextName}.`
+        : `It is time to move on. ${name} should be finished.`,
+    })
+  }
+  return list.sort((a, b) => a.epoch - b.epoch)
+}
+
+export async function sweepMoveNotices(db, now = Date.now(), previous = now) {
+  const gap = now - previous
+  if (!(gap > 0) || gap > 20000) return { sent: 0, skipped: true }
+  if (getSettings(db).jobEdgeNotify !== 'notify') return { sent: 0, skipped: false }
+  const date = zonedDate(new Date(now))
+  const days = db.prepare(`SELECT * FROM days WHERE work_date = ? AND trigger_result = 'go' AND stopped_at IS NULL`).all(date)
+  let sent = 0
+  for (const day of days) {
+    const operators = new Set()
+    for (const stop of stopsFor(db, day.id)) {
+      for (const seat of crewFor(db, stop.id)) operators.add(seat.operator_id)
+    }
+    for (const operatorId of operators) {
+      for (const boundary of operatorBoundaries(db, day, operatorId)) {
+        if (!(boundary.epoch > previous && boundary.epoch <= now)) continue
+        const already = db.prepare(`SELECT id FROM messages WHERE day_id = ? AND operator_id = ? AND kind = 'move' AND body = ? LIMIT 1`).get(day.id, operatorId, boundary.text)
+        if (already) continue
+        const rows = await notifyOperator(db, day, operatorId, 'move', boundary.text)
+        sent += rows.length
+      }
+    }
+  }
+  return { sent, skipped: false }
 }
 
 async function closeOut(db, stop, operatorId, outcome) {

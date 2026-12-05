@@ -99,6 +99,23 @@ export function nowIso() {
   return new Date().toISOString()
 }
 
+// A plan minute is an Edmonton wall time on the work date. Minute 1470 is
+// 00:30 the next calendar day, the same instant as minute 30 on that date.
+export function edmontonInstant(workDate, minutes) {
+  const dayOffset = Math.floor(Number(minutes) / 1440)
+  const clock = ((Number(minutes) % 1440) + 1440) % 1440
+  const [year, month, day] = String(workDate).split('-').map(Number)
+  return new Date(Date.UTC(year, month - 1, day + dayOffset, 0, clock) + MOUNTAIN_OFFSET_MS)
+}
+
+export function edmontonStamp(workDate, minutes) {
+  const instant = edmontonInstant(workDate, minutes)
+  const wall = new Date(instant.getTime() - MOUNTAIN_OFFSET_MS)
+  const pad = (value) => String(value).padStart(2, '0')
+  const iso = `${wall.getUTCFullYear()}-${pad(wall.getUTCMonth() + 1)}-${pad(wall.getUTCDate())}T${pad(wall.getUTCHours())}:${pad(wall.getUTCMinutes())}:${pad(wall.getUTCSeconds())}-06:00`
+  return { epoch: instant.getTime(), iso }
+}
+
 export function hoursBetween(startIso, endIso) {
   if (!startIso || !endIso) return 0
   const ms = new Date(endIso).getTime() - new Date(startIso).getTime()

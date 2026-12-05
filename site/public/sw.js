@@ -24,14 +24,24 @@ self.addEventListener('push', (event) => {
   event.waitUntil(self.registration.showNotification(data.title || 'Kakwa dispatch', {
     body: data.body || '',
     icon: './icon.svg',
+    tag: data.tag || undefined,
+    renotify: Boolean(data.tag),
+    data: { url: data.url || './#/operator' },
   }))
 })
 
 self.addEventListener('notificationclick', (event) => {
   event.notification.close()
-  event.waitUntil(self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clients) => {
-    const open = clients.find((client) => 'focus' in client)
-    if (open) return open.focus()
-    return self.clients.openWindow('./')
+  const notice = event.notification.body || ''
+  const targetUrl = new URL('./#/operator', self.registration.scope)
+  targetUrl.hash = notice ? `#/operator?notice=${encodeURIComponent(notice)}` : '#/operator'
+  const target = targetUrl.href
+  event.waitUntil(self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(async (clients) => {
+    const open = clients.find((client) => client.url.startsWith(self.registration.scope))
+    if (open) {
+      if ('navigate' in open) await open.navigate(target).catch(() => {})
+      return open.focus()
+    }
+    return self.clients.openWindow(target)
   }))
 })
