@@ -1,0 +1,11 @@
+{
+  "name": "Kakwa Dispatch",
+  "short_name": "Kakwa",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#e7efe8",
+  "theme_color": "#8b0e04",
+  "icons": [
+    { "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}
