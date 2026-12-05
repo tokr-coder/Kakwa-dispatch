@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import webpush from 'web-push'
 import { HttpError } from './errors.js'
 import { hashPassword } from './passwords.js'
-import { addDays, formatTime, hoursBetween, labelClock, labelTime, nowIso, parseTime, zonedDate, zonedMinutes } from './time.js'
+import { addDays, formatTime, hoursBetween, labelClock, labelTime, nowIso, parseTime, shiftMinute, shiftOrigin, zonedDate, zonedMinutes } from './time.js'
 import { formatMeasure, fromDisplay, SAND_STEPS_YARDS, toDisplay, unitLabel, unitsOf } from './units.js'
 import { workflowById, workflows } from './workflows.js'
 
@@ -1721,7 +1721,8 @@ export function operatorPlan(db, operatorId, date, shift = 'morning') {
       endedLabel: owes ? '' : labelClock(stop.endedAt || personalEnd),
     }
   })
-  mine.sort((a, b) => (parseTime(a.expectedStart) ?? 0) - (parseTime(b.expectedStart) ?? 0) || (parseTime(a.windowStart) ?? 0) - (parseTime(b.windowStart) ?? 0))
+  const origin = shiftOrigin(mine.map((stop) => parseTime(stop.expectedStart) ?? parseTime(stop.windowStart)))
+  mine.sort((a, b) => shiftMinute(parseTime(a.expectedStart) ?? parseTime(a.windowStart), origin) - shiftMinute(parseTime(b.expectedStart) ?? parseTime(b.windowStart), origin))
   const operator = db.prepare('SELECT * FROM operators WHERE id = ?').get(operatorId)
   const machineChoices = day && day.trigger_result === 'go' && !day.stopped_at ? openMachines(db, day.id, operatorId, mine) : []
   const shiftStep = describeShift(db, operatorId, day)
@@ -1877,7 +1878,12 @@ function operatorStops(db, dayId, operatorId) {
     JOIN crew ON crew.stop_id = stops.id
     WHERE stops.day_id = ? AND crew.operator_id = ?
     ORDER BY stops.window_start, stops.sort_order`).all(dayId, operatorId)
-  return rows.sort((a, b) => operatorArrival(db, a, operatorId) - operatorArrival(db, b, operatorId) || a.window_start - b.window_start || a.sort_order - b.sort_order)
+  const origin = shiftOrigin(rows.map((stop) => operatorArrival(db, stop, operatorId)))
+  return rows.sort((a, b) => {
+    const left = shiftMinute(operatorArrival(db, a, operatorId), origin)
+    const right = shiftMinute(operatorArrival(db, b, operatorId), origin)
+    return left - right || shiftMinute(a.window_start, origin) - shiftMinute(b.window_start, origin) || a.sort_order - b.sort_order
+  })
 }
 
 function describeShift(db, operatorId, day) {

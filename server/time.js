@@ -31,10 +31,41 @@ export function parseTime(value) {
   return hour * 60 + minute
 }
 
+const DAY_MINUTES = 1440
+
+function clockMinute(minute) {
+  if (minute == null || !Number.isFinite(Number(minute))) return null
+  return ((Number(minute) % DAY_MINUTES) + DAY_MINUTES) % DAY_MINUTES
+}
+
+// A shift can cross midnight. The long empty stretch is the break, and the
+// next time after that stretch is the start. 11:30 PM then comes before 12:30 AM.
+export function shiftOrigin(minutes) {
+  const clocks = [...new Set(minutes.map(clockMinute).filter((value) => value != null))].sort((a, b) => a - b)
+  if (!clocks.length) return 0
+  let largest = clocks[0] + DAY_MINUTES - clocks[clocks.length - 1]
+  let origin = clocks[0]
+  for (let index = 1; index < clocks.length; index += 1) {
+    const gap = clocks[index] - clocks[index - 1]
+    if (gap > largest) {
+      largest = gap
+      origin = clocks[index]
+    }
+  }
+  return origin
+}
+
+export function shiftMinute(minute, origin) {
+  const clock = clockMinute(minute)
+  if (clock == null) return Number.POSITIVE_INFINITY
+  const start = clockMinute(origin) ?? 0
+  return clock < start ? clock + DAY_MINUTES : clock
+}
+
 export function formatTime(minutes) {
   if (minutes == null) return ''
   const hour = Math.floor(minutes / 60) % 24
-  const minute = minutes % 60
+  const minute = ((minutes % 60) + 60) % 60
   return `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`
 }
 

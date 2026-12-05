@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { after, before, test } from 'node:test'
 import { startServer } from '../server/app.js'
 import { openDatabase } from '../server/db.js'
-import { addDays, labelClock, zonedDate, zonedMinutes } from '../server/time.js'
+import { addDays, labelClock, shiftMinute, shiftOrigin, zonedDate, zonedMinutes } from '../server/time.js'
 
 const db = openDatabase()
 const server = startServer(db, 0)
@@ -1523,4 +1523,49 @@ test('a go near the end tells signed-in operators to move on before they start t
   assert.equal(two.payload.moveOn.finishAt, end)
   assert.match(one.payload.overdue.text, /It is time to move on\. Northgate/)
   assert.equal(two.payload.overdue.text, one.payload.overdue.text)
+})
+
+test('an operator plan keeps evening sites ahead of times after midnight', async () => {
+  const origin = shiftOrigin([30, 90, 23 * 60 + 30])
+  assert.equal(origin, 23 * 60 + 30)
+  assert.deepEqual([23 * 60 + 30, 30, 90].map((minute) => shiftMinute(minute, origin)), [23 * 60 + 30, 1470, 1530])
+  const api = client()
+  await api('/api/auth/login', { method: 'POST', body: { email: 'dispatcher@kakwa.example', password: 'spruce-day-shift' } })
+  const catalog = await api('/api/catalog')
+  const site = (id) => catalog.payload.sites.find((item) => item.id === id)
+  const horizon = site('site-horizon')
+  const cedar = site('site-cedar')
+  const lakeland = site('site-lakeland')
+  const date = addDays(today, 64)
+  try {
+    assert.equal((await api('/api/sites/site-horizon', { method: 'PATCH', body: { ...horizon, pushMinutes: 60 } })).status, 200)
+    assert.equal((await api('/api/sites/site-cedar', { method: 'PATCH', body: { ...cedar, pushMinutes: 60 } })).status, 200)
+    assert.equal((await api('/api/sites/site-lakeland', { method: 'PATCH', body: { ...lakeland, pushMinutes: 60 } })).status, 200)
+    assert.equal((await api('/api/plan/start', { method: 'POST', body: { date, workflow: 'pushing', start: '23:30' } })).status, 200)
+    const first = await api('/api/stops', { method: 'POST', body: { date, workflow: 'pushing', siteId: 'site-horizon', operatorIds: ['op-1'] } })
+    const second = await api('/api/stops', { method: 'POST', body: { date, workflow: 'pushing', siteId: 'site-cedar' } })
+    const third = await api('/api/stops', { method: 'POST', body: { date, workflow: 'pushing', siteId: 'site-lakeland' } })
+    assert.equal(first.status, 200, first.payload.error)
+    assert.equal(second.status, 200, second.payload.error)
+    assert.equal(third.status, 200, third.payload.error)
+    const operator = client()
+    await operator('/api/auth/login', { method: 'POST', body: { email: 'operator1@kakwa.example', password: 'operator-1-day' } })
+    const chained = await operator('/api/operator?date=' + date)
+    assert.deepEqual(chained.payload.stops.map((stop) => stop.siteName), ['Horizon School', 'Cedar Court Clinic, Clinic Group', 'Lakeland Warehouse'])
+    assert.deepEqual(chained.payload.stops.map((stop) => stop.windowStart), ['23:30', '00:30', '01:30'])
+    db.prepare('UPDATE stops SET window_start = ?, window_end = ? WHERE id = ?').run(30, 90, second.payload.stop.id)
+    db.prepare('UPDATE stops SET window_start = ?, window_end = ? WHERE id = ?').run(90, 150, third.payload.stop.id)
+    const wrapped = await operator('/api/operator?date=' + date)
+    assert.deepEqual(wrapped.payload.stops.map((stop) => stop.windowStart), ['23:30', '00:30', '01:30'])
+    assert.deepEqual(wrapped.payload.stops.map((stop) => stop.siteName), ['Horizon School', 'Cedar Court Clinic, Clinic Group', 'Lakeland Warehouse'])
+    const go = await api('/api/trigger', { method: 'POST', body: { date, decision: 'go' } })
+    assert.equal(go.status, 200, go.payload.error)
+    const started = await operator('/api/operator?date=' + date)
+    assert.equal(started.payload.shiftStep.site.siteName, 'Horizon School')
+    assert.deepEqual(started.payload.stops.map((stop) => stop.siteName), ['Horizon School', 'Cedar Court Clinic, Clinic Group', 'Lakeland Warehouse'])
+  } finally {
+    await api('/api/sites/site-horizon', { method: 'PATCH', body: horizon })
+    await api('/api/sites/site-cedar', { method: 'PATCH', body: cedar })
+    await api('/api/sites/site-lakeland', { method: 'PATCH', body: lakeland })
+  }
 })
