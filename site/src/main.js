@@ -24,7 +24,8 @@ const state = {
   siteComment: '',
   overdue: null,
   overdueDismissed: '',
-  overdueTimer: 0,
+  dueWatch: null,
+  moveTimer: 0,
 }
 
 const screenEl = () => document.querySelector('#screen')
@@ -72,11 +73,7 @@ function screen({ kicker, title, lede, back, body }) {
     : ''
   const toast = (kind, text) => `<div class="toast toast-${kind}" role="${kind === 'warn' ? 'alert' : 'status'}"><p>${esc(text)}</p><button type="button" data-act="dismiss-toast" data-kind="${kind}" aria-label="Dismiss">×</button></div>`
   const toasts = `${state.error ? toast('warn', state.error) : ''}${state.notice ? toast('ok', state.notice) : ''}`
-  const overdue = state.me?.role === 'operator' && state.overdue?.text && state.overdueDismissed !== state.overdue.stopId
-    ? `<div class="modal-back"><div class="modal" role="alertdialog" aria-modal="true" aria-labelledby="overdue-title"><p id="overdue-title">${esc(state.overdue.text)}</p><button type="button" class="primary" data-act="dismiss-overdue">OK</button></div></div>`
-    : ''
   return `${toasts ? `<div class="toasts">${toasts}</div>` : ''}
-    ${overdue}
     <section class="screen">
       ${back ? `<button type="button" class="back" data-go="${esc(back)}">Back</button>` : ''}
       ${heading}
@@ -156,34 +153,63 @@ function mountainMinutes(date = new Date()) {
   return wall.getUTCHours() * 60 + wall.getUTCMinutes()
 }
 
-function applyOverdue(plan) {
-  clearTimeout(state.overdueTimer)
-  state.overdueTimer = 0
-  const step = plan?.shiftStep
-  const onSite = step?.site?.id && ['start-meter', 'finish', 'end-meter'].includes(step.step)
-  if (!onSite || step.finishAt == null) {
-    state.overdue = null
+function rememberMove(plan) {
+  const step = plan?.shiftStep || {}
+  const sent = plan?.moveOn
+  if (sent?.stopId && sent.finishAt != null && !['waiting', 'stopped', 'done'].includes(step.step)) {
+    state.dueWatch = { stopId: sent.stopId, finishAt: Number(sent.finishAt), name: sent.siteName }
+  } else {
+    const stops = plan?.stops || []
+    const stop = stops.find((item) => item.id === step.site?.id)
+      || (['go', 'machine', 'start'].includes(step.step) ? stops.find((item) => !item.endedAt) : null)
+    const finishAt = stop ? minutesOf(stop.releaseAt || stop.windowEnd) : NaN
+    state.dueWatch = stop && !stop.endedAt && Number.isFinite(finishAt)
+      ? { stopId: stop.id, finishAt, name: stop.siteName }
+      : null
+  }
+  tickMoveOn()
+}
+
+function tickMoveOn() {
+  const due = state.dueWatch
+  if (!due || !Number.isFinite(due.finishAt)) return
+  if (state.overdueDismissed === due.stopId || mountainMinutes() < due.finishAt) {
+    if (state.overdue?.stopId === due.stopId) state.overdue = null
+    mountOverdue()
     return
   }
-  const stopId = step.site.id
-  const text = `It is time to move on. ${step.site.siteName} should be finished.`
-  const finishAt = Number(step.finishAt)
-  if (mountainMinutes() >= finishAt) {
-    state.overdue = state.overdueDismissed === stopId ? null : { stopId, text }
+  state.overdue = { stopId: due.stopId, text: `It is time to move on. ${due.name} should be finished.` }
+  mountOverdue()
+}
+
+function mountOverdue() {
+  let node = document.getElementById('overdue')
+  const show = state.me?.role === 'operator' && state.overdue?.text && state.overdueDismissed !== state.overdue.stopId
+  if (!show) {
+    node?.remove()
     return
   }
-  state.overdue = null
-  const wait = (finishAt - mountainMinutes()) * 60000 - new Date().getSeconds() * 1000
-  const show = () => {
-    if (state.overdueDismissed === stopId) return
-    if (mountainMinutes() < finishAt) {
-      state.overdueTimer = setTimeout(show, 1000)
-      return
-    }
-    state.overdue = { stopId, text }
-    draw()
+  if (!node) {
+    node = document.createElement('div')
+    node.id = 'overdue'
+    node.className = 'modal-back'
+    node.innerHTML = '<div class="modal" role="alertdialog" aria-modal="true" aria-labelledby="overdue-title"><p id="overdue-title"></p><button type="button" class="primary" data-act="dismiss-overdue">OK</button></div>'
+    document.body.appendChild(node)
   }
-  state.overdueTimer = setTimeout(show, Math.max(250, wait))
+  const title = node.querySelector('#overdue-title')
+  if (title && title.textContent !== state.overdue.text) title.textContent = state.overdue.text
+}
+
+function watchMove() {
+  const { path } = pathOf()
+  const watching = state.me?.role === 'operator' && (path === '/operator' || path.startsWith('/operator/'))
+  if (!watching) {
+    clearInterval(state.moveTimer)
+    state.moveTimer = 0
+    return
+  }
+  if (state.moveTimer) return
+  state.moveTimer = setInterval(tickMoveOn, 1000)
 }
 
 function watchOperator() {
@@ -214,7 +240,7 @@ async function pollOperator() {
     const changed = Boolean(previous) && previous !== stamp
     const hadOverdue = state.overdue?.text || ''
     state.planStamp = stamp
-    applyOverdue(result.payload)
+    rememberMove(result.payload)
     if (changed && Date.now() - (state.localActionAt || 0) > 2500 && !state.error) {
       state.notice = 'The plan was updated.'
       state.toastText = ''
@@ -247,6 +273,8 @@ async function draw() {
   }
   armToast()
   watchOperator()
+  watchMove()
+  mountOverdue()
 }
 
 async function render(path) {
@@ -1491,7 +1519,7 @@ async function operatorHome() {
   const step = plan.shiftStep || { step: 'waiting' }
   state.planStamp = planStamp(plan)
   state.shiftStep = step.step
-  applyOverdue(plan)
+  rememberMove(plan)
   const asDispatcher = state.me.role === 'dispatcher'
   const onSite = step.step === 'finish'
   return screen({

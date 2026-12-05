@@ -416,9 +416,16 @@ body.signed-in .menu-btn { display: inline-flex; }
 }
 .primary.done .done-line { font-weight: 400; color: rgba(255, 255, 255, 0.88); }
 .timeline { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
-.timeline-stop { min-width: 0; border: 1px solid var(--line); border-radius: 12px; background: white; overflow: hidden; }
-.timeline-stop.is-current { border-color: var(--spruce); background: var(--spruce-soft); box-shadow: inset 4px 0 0 var(--spruce); }
+.timeline-stop { position: relative; min-width: 0; border: 1px solid var(--line); border-radius: 12px; background: white; overflow: visible; }
+.timeline-stop.is-current {
+  z-index: 2;
+  border-color: var(--spruce);
+  background: var(--spruce-soft);
+  box-shadow: 0 0 0 2px var(--spruce), 0 8px 18px rgba(28, 43, 36, 0.22);
+}
 .timeline-stop.is-current .line-toggle { background: var(--spruce-soft); }
+.line-toggle { border-radius: 11px; }
+.timeline-stop:has(.line-card) .line-toggle { border-radius: 11px 11px 0 0; }
 .now {
   display: inline-block;
   margin-right: 6px;
@@ -433,7 +440,7 @@ body.signed-in .menu-btn { display: inline-flex; }
 .modal-back {
   position: fixed;
   inset: 0;
-  z-index: 40;
+  z-index: 50;
   display: flex;
   align-items: flex-end;
   justify-content: center;

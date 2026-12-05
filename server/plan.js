@@ -1726,12 +1726,14 @@ export function operatorPlan(db, operatorId, date, shift = 'morning') {
   const machineChoices = day && day.trigger_result === 'go' && !day.stopped_at ? openMachines(db, day.id, operatorId, mine) : []
   const shiftStep = describeShift(db, operatorId, day)
   noteFinish(db, day, operatorId, shiftStep)
+  const moveOn = moveTarget(db, day, operatorId, shiftStep)
   return {
     ...plan,
     stops: mine,
     needsMachine: machineChoices.length > 0,
     machineChoices,
-    overdue: noteOverdue(db, day, operatorId, shiftStep),
+    moveOn,
+    overdue: noteOverdue(db, day, operatorId, moveOn),
     shiftStep,
     operator: {
       id: operator.id,
@@ -2043,25 +2045,45 @@ function partnersFinished(db, stopId, operatorId) {
     .map((seat) => seat.operator_label)
 }
 
+function cardFinish(stop) {
+  if (!stop) return null
+  if (stop.release_at != null) return stop.release_at
+  return stop.window_end
+}
+
+function moveTarget(db, day, operatorId, step) {
+  if (!day || day.stopped_at || day.trigger_result !== 'go') return null
+  if (['waiting', 'stopped', 'done'].includes(step?.step)) return null
+  const rows = operatorStops(db, day.id, operatorId)
+  const chosen = step?.site?.id ? rows.find((item) => item.id === step.site.id) : null
+  const stop = chosen || rows.find((item) => !item.ended_at)
+  if (!stop || stop.ended_at) return null
+  const seat = crewFor(db, stop.id).find((item) => item.operator_id === operatorId)
+  const stint = openStint(db, day.id, operatorId)
+  const owes = stint && (stint.stop_id === stop.id || (stint.site_id === stop.site_id && stint.workflow === stop.workflow))
+  if (seat?.closed_at && !owes) return null
+  const finishAt = cardFinish(stop)
+  if (finishAt == null) return null
+  return { stopId: stop.id, finishAt, siteName: siteName(db, stop.site_id) }
+}
+
 function noteFinish(db, day, operatorId, step) {
   if (!day || !step?.site?.id) return
   if (!['start-meter', 'finish', 'end-meter'].includes(step.step)) return
   const stop = db.prepare('SELECT * FROM stops WHERE id = ?').get(step.site.id)
-  if (!stop) return
-  const seat = crewFor(db, stop.id).find((item) => item.operator_id === operatorId)
-  const finishAt = seat?.release_at != null ? seat.release_at : stop.window_end
+  const finishAt = cardFinish(stop)
   if (finishAt == null) return
   step.finishAt = finishAt
   step.nowMinute = zonedMinutes()
 }
 
-function noteOverdue(db, day, operatorId, step) {
-  if (!day || day.work_date !== zonedDate() || day.stopped_at) return null
-  if (step?.finishAt == null || step.nowMinute == null || step.nowMinute < step.finishAt) return null
-  const text = `It is time to move on. ${step.site.siteName} should be finished.`
+function noteOverdue(db, day, operatorId, moveOn) {
+  if (!day || day.work_date !== zonedDate() || day.stopped_at || !moveOn) return null
+  if (zonedMinutes() < moveOn.finishAt) return null
+  const text = `It is time to move on. ${moveOn.siteName} should be finished.`
   const already = db.prepare(`SELECT id FROM messages WHERE day_id = ? AND operator_id = ? AND kind = 'overdue' AND body = ? LIMIT 1`).get(day.id, operatorId, text)
   if (!already) void notifyOperator(db, day, operatorId, 'overdue', text)
-  return { stopId: step.site.id, text }
+  return { stopId: moveOn.stopId, text }
 }
 
 async function closeOut(db, stop, operatorId, outcome) {

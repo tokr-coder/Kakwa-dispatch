@@ -1496,3 +1496,31 @@ test('both operators still on the site are told to move on at UTC-6', async () =
   assert.equal(two.payload.overdue.text, one.payload.overdue.text)
   assert.equal(one.payload.shiftStep.finishAt, minute)
 })
+
+test('a go near the end tells signed-in operators to move on before they start the shift', async () => {
+  const api = client()
+  await api('/api/auth/login', { method: 'POST', body: { email: 'dispatcher@kakwa.example', password: 'spruce-day-shift' } })
+  const date = today
+  const added = await api('/api/stops', { method: 'POST', body: {
+    date, shift: 'night', workflow: 'hauling', siteId: 'site-northgate', operatorIds: ['op-5', 'op-7'],
+    travelMinutes: 10, loadMinutes: 10, unloadMinutes: 10,
+  } })
+  assert.equal(added.status, 200, added.payload.error)
+  const end = zonedMinutes()
+  const start = (end + 1440 - 60) % 1440
+  db.prepare('UPDATE stops SET window_start = ?, window_end = ? WHERE id = ?').run(start, end, added.payload.stop.id)
+  const go = await api('/api/trigger', { method: 'POST', body: { date, shift: 'night', decision: 'go' } })
+  assert.equal(go.status, 200, go.payload.error)
+  const first = client()
+  const second = client()
+  await first('/api/auth/login', { method: 'POST', body: { email: 'operator5@kakwa.example', password: 'operator-5-day' } })
+  await second('/api/auth/login', { method: 'POST', body: { email: 'operator7@kakwa.example', password: 'operator-7-day' } })
+  const one = await first('/api/operator?date=' + date + '&shift=night')
+  const two = await second('/api/operator?date=' + date + '&shift=night')
+  assert.equal(one.payload.shiftStep.step, 'go', one.payload.shiftStep.step)
+  assert.equal(two.payload.shiftStep.step, 'go')
+  assert.equal(one.payload.moveOn.finishAt, end)
+  assert.equal(two.payload.moveOn.finishAt, end)
+  assert.match(one.payload.overdue.text, /It is time to move on\. Northgate/)
+  assert.equal(two.payload.overdue.text, one.payload.overdue.text)
+})
