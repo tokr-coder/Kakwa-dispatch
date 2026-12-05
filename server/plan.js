@@ -1887,8 +1887,8 @@ function describeShift(db, operatorId, day) {
   const open = rows.find((stop) => stillOpenFor(db, stop, operatorId))
   const owed = owedStop(db, day.id, operatorId, rows)
   if (owed && (!open || open.id !== owed.stop.id)) return endMeterStep(db, owed.stop, operatorId, owed.stint)
-  if (day.stopped_at && !open) return { step: 'stopped', machine: machineBrief(machine), site: null, others: [] }
-  if (!saved.shift_started && rows.length && !open) {
+  if (!saved.shift_started && rows.length && !owed) {
+    if (day.stopped_at) return { step: 'stopped', machine: machineBrief(machine), site: null, others: [] }
     const upcoming = rows.filter((stop) => !stop.ended_at)
     const first = upcoming[0] || rows[0]
     const minute = first ? operatorArrival(db, first, operatorId) : null
@@ -1900,6 +1900,7 @@ function describeShift(db, operatorId, day) {
       others: upcoming.slice(1).map((stop) => siteBrief(db, stop)),
     }
   }
+  if (day.stopped_at && !open) return { step: 'stopped', machine: machineBrief(machine), site: null, others: [] }
   if (open && machine) {
     const brief = siteBrief(db, open)
     const info = machineBrief(machine)

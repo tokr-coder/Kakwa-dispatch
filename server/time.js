@@ -1,12 +1,18 @@
-export const ZONE = 'America/Edmonton'
+// Alberta keeps daylight time all year. Plan times and the move-on clock are
+// UTC-6 in December the same as in July. The offset is fixed so a server
+// timezone database cannot move winter back to UTC-7.
+const MOUNTAIN_OFFSET_MS = 6 * 60 * 60 * 1000
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+
+function mountain(date) {
+  return new Date(date.getTime() - MOUNTAIN_OFFSET_MS)
+}
 
 export function zonedDate(date = new Date()) {
-  return new Intl.DateTimeFormat('en-CA', {
-    timeZone: ZONE,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).format(date)
+  const wall = mountain(date)
+  const month = String(wall.getUTCMonth() + 1).padStart(2, '0')
+  const day = String(wall.getUTCDate()).padStart(2, '0')
+  return `${wall.getUTCFullYear()}-${month}-${day}`
 }
 
 export function addDays(iso, days) {
@@ -43,33 +49,19 @@ export function labelTime(minutes) {
 
 export function labelClock(iso) {
   if (!iso) return ''
-  return new Intl.DateTimeFormat('en-US', {
-    timeZone: ZONE,
-    hour: 'numeric',
-    minute: '2-digit',
-  }).format(new Date(iso))
+  const wall = mountain(new Date(iso))
+  return labelTime(wall.getUTCHours() * 60 + wall.getUTCMinutes())
 }
 
 export function labelWhen(iso) {
   if (!iso) return ''
-  return new Intl.DateTimeFormat('en-US', {
-    timeZone: ZONE,
-    month: 'short',
-    day: 'numeric',
-    hour: 'numeric',
-    minute: '2-digit',
-  }).format(new Date(iso))
+  const wall = mountain(new Date(iso))
+  return `${MONTHS[wall.getUTCMonth()]} ${wall.getUTCDate()}, ${labelTime(wall.getUTCHours() * 60 + wall.getUTCMinutes())}`
 }
 
 export function zonedMinutes(date = new Date()) {
-  const parts = new Intl.DateTimeFormat('en-US', {
-    timeZone: ZONE,
-    hour: '2-digit',
-    minute: '2-digit',
-    hourCycle: 'h23',
-  }).formatToParts(date)
-  const read = (type) => Number(parts.find((part) => part.type === type)?.value || 0)
-  return (read('hour') % 24) * 60 + read('minute')
+  const wall = mountain(date)
+  return wall.getUTCHours() * 60 + wall.getUTCMinutes()
 }
 
 export function nowIso() {

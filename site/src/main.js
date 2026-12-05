@@ -149,31 +149,41 @@ function armToast() {
   }, 4000)
 }
 
+// Alberta keeps daylight time. This is UTC-6 all year, including December,
+// and does not follow a timezone database that returns to UTC-7 in winter.
+function mountainMinutes(date = new Date()) {
+  const wall = new Date(date.getTime() - 6 * 60 * 60 * 1000)
+  return wall.getUTCHours() * 60 + wall.getUTCMinutes()
+}
+
 function applyOverdue(plan) {
   clearTimeout(state.overdueTimer)
   state.overdueTimer = 0
-  const due = plan?.overdue
-  if (due?.stopId && state.overdueDismissed === due.stopId) {
+  const step = plan?.shiftStep
+  const onSite = step?.site?.id && ['start-meter', 'finish', 'end-meter'].includes(step.step)
+  if (!onSite || step.finishAt == null) {
     state.overdue = null
     return
   }
-  if (due?.text) {
-    state.overdue = due
+  const stopId = step.site.id
+  const text = `It is time to move on. ${step.site.siteName} should be finished.`
+  const finishAt = Number(step.finishAt)
+  if (mountainMinutes() >= finishAt) {
+    state.overdue = state.overdueDismissed === stopId ? null : { stopId, text }
     return
   }
   state.overdue = null
-  const step = plan?.shiftStep
-  if (!step?.site?.id || !['start-meter', 'finish', 'end-meter'].includes(step.step)) return
-  if (step.finishAt == null || step.nowMinute == null) return
-  const wait = step.finishAt - step.nowMinute
-  if (wait <= 0) return
-  const stopId = step.site.id
-  const text = `It is time to move on. ${step.site.siteName} should be finished.`
-  state.overdueTimer = setTimeout(() => {
+  const wait = (finishAt - mountainMinutes()) * 60000 - new Date().getSeconds() * 1000
+  const show = () => {
     if (state.overdueDismissed === stopId) return
+    if (mountainMinutes() < finishAt) {
+      state.overdueTimer = setTimeout(show, 1000)
+      return
+    }
     state.overdue = { stopId, text }
     draw()
-  }, wait * 60000)
+  }
+  state.overdueTimer = setTimeout(show, Math.max(250, wait))
 }
 
 function watchOperator() {

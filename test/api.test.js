@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { after, before, test } from 'node:test'
 import { startServer } from '../server/app.js'
 import { openDatabase } from '../server/db.js'
-import { addDays, zonedDate, zonedMinutes } from '../server/time.js'
+import { addDays, labelClock, zonedDate, zonedMinutes } from '../server/time.js'
 
 const db = openDatabase()
 const server = startServer(db, 0)
@@ -1423,4 +1423,76 @@ test('a site past its planned finish tells the operator to move on', async () =>
   const noticesAgain = loggedAgain.payload.messages.filter((message) => message.kind === 'overdue' && message.operatorId === 'op-6')
   assert.equal(noticesAgain.length, notices.length)
   assert.equal(again.payload.overdue.text, due.payload.overdue.text)
+})
+
+test('winter clocks stay on UTC-6, including December', () => {
+  const winterAfternoon = new Date('2026-01-15T21:00:00Z')
+  assert.equal(zonedMinutes(winterAfternoon), 15 * 60)
+  assert.equal(zonedDate(winterAfternoon), '2026-01-15')
+  const december = new Date('2026-12-05T21:00:00Z')
+  assert.equal(zonedMinutes(december), 15 * 60)
+  assert.equal(zonedDate(december), '2026-12-05')
+  assert.equal(labelClock('2026-12-05T21:00:00.000Z'), '3:00 PM')
+  assert.equal(zonedDate(new Date('2026-12-05T04:30:00Z')), '2026-12-04')
+  assert.equal(zonedMinutes(new Date('2026-12-05T04:30:00Z')), 22 * 60 + 30)
+})
+
+test('starting a shared site leaves the other operator on Start Shift', async () => {
+  const api = client()
+  await api('/api/auth/login', { method: 'POST', body: { email: 'dispatcher@kakwa.example', password: 'spruce-day-shift' } })
+  const date = addDays(today, 62)
+  const added = await api('/api/stops', { method: 'POST', body: {
+    date, workflow: 'pushing', siteId: 'site-horizon', operatorIds: ['op-1', 'op-2'],
+  } })
+  assert.equal(added.status, 200, added.payload.error)
+  assert.equal((await api('/api/trigger', { method: 'POST', body: { date, decision: 'go' } })).status, 200)
+  const first = client()
+  const second = client()
+  await first('/api/auth/login', { method: 'POST', body: { email: 'operator1@kakwa.example', password: 'operator-1-day' } })
+  await second('/api/auth/login', { method: 'POST', body: { email: 'operator2@kakwa.example', password: 'operator-2-day' } })
+  assert.equal((await second('/api/operator/shift', { method: 'POST', body: { date } })).status, 200)
+  assert.equal((await second('/api/operator/machine', { method: 'POST', body: { date, machineId: 'ld-19' } })).status, 200)
+  const started = await second('/api/operator/start', { method: 'POST', body: { stopId: added.payload.stop.id } })
+  assert.equal(started.status, 200, started.payload.error)
+  assert.equal(started.payload.shiftStep.step, 'start-meter')
+  const waiting = await first('/api/operator?date=' + date)
+  assert.equal(waiting.payload.shiftStep.step, 'go')
+  const joined = await first('/api/operator/shift', { method: 'POST', body: { date } })
+  assert.equal(joined.status, 200, joined.payload.error)
+  assert.equal(joined.payload.shiftStep.step, 'machine')
+  const claimed = await first('/api/operator/machine', { method: 'POST', body: { date, machineId: 'ld-12' } })
+  assert.equal(claimed.status, 200, claimed.payload.error)
+  assert.equal(claimed.payload.shiftStep.step, 'start-meter')
+  assert.equal(claimed.payload.shiftStep.site.id, added.payload.stop.id)
+})
+
+test('both operators still on the site are told to move on at UTC-6', async () => {
+  const api = client()
+  await api('/api/auth/login', { method: 'POST', body: { email: 'dispatcher@kakwa.example', password: 'spruce-day-shift' } })
+  const date = today
+  const added = await api('/api/stops', { method: 'POST', body: {
+    date, shift: 'night', workflow: 'sanding', siteId: 'site-pinnacle', operatorIds: ['op-3', 'op-4'],
+  } })
+  assert.equal(added.status, 200, added.payload.error)
+  const minute = zonedMinutes()
+  db.prepare('UPDATE stops SET window_start = ?, window_end = ? WHERE id = ?').run(minute > 2 ? minute - 2 : 0, minute, added.payload.stop.id)
+  const go = await api('/api/trigger', { method: 'POST', body: { date, shift: 'night', decision: 'go' } })
+  assert.equal(go.status, 200, go.payload.error)
+  const first = client()
+  const second = client()
+  await first('/api/auth/login', { method: 'POST', body: { email: 'operator3@kakwa.example', password: 'operator-3-day' } })
+  await second('/api/auth/login', { method: 'POST', body: { email: 'operator4@kakwa.example', password: 'operator-4-day' } })
+  for (const [operator, machine] of [[first, 'st-6'], [second, 'st-3']]) {
+    const shift = await operator('/api/operator/shift', { method: 'POST', body: { date, shift: 'night' } })
+    assert.equal(shift.status, 200, shift.payload.error)
+    const claimed = await operator('/api/operator/machine', { method: 'POST', body: { date, shift: 'night', machineId: machine } })
+    assert.equal(claimed.status, 200, claimed.payload.error)
+    const started = await operator('/api/operator/start', { method: 'POST', body: { stopId: added.payload.stop.id } })
+    assert.equal(started.status, 200, started.payload.error)
+  }
+  const one = await first('/api/operator?date=' + date + '&shift=night')
+  const two = await second('/api/operator?date=' + date + '&shift=night')
+  assert.match(one.payload.overdue.text, /It is time to move on\. Pinnacle/)
+  assert.equal(two.payload.overdue.text, one.payload.overdue.text)
+  assert.equal(one.payload.shiftStep.finishAt, minute)
 })
