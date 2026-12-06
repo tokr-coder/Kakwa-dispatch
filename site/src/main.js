@@ -1612,7 +1612,7 @@ function wizardBody(plan) {
     state.commentFor = site.id
     state.siteComment = noted.driverNote || ''
   }
-  const showPlanLabel = step.step === 'machine' || step.step === 'done'
+  const showPlanLabel = step.step === 'machine'
   const planBelow = `${showPlanLabel ? '<p class="kicker">The plan</p>' : ''}${operatorTimeline(plan, step, step.step === 'start')}`
   if (step.step === 'machine') {
     const picker = machine
@@ -1627,7 +1627,7 @@ function wizardBody(plan) {
     return `${picker}${planBelow}`
   }
   if (step.step === 'start' || step.step === 'done') {
-    return `${step.step === 'done' ? '<p class="ok">That is the list.</p>' : ''}${planBelow}`
+    return `${step.step === 'done' ? '<p class="ok">The plan is done.</p>' : ''}${planBelow}`
   }
   if ((step.step === 'start-meter' || step.step === 'end-meter') && site && machine) {
     return `${planBelow}${readingModal(step)}`
@@ -1661,7 +1661,7 @@ async function operatorHome() {
   const title = step.step === 'go' ? "It's a go"
     : step.step === 'machine' ? 'Which machine are you using?'
     : step.step === 'stopped' ? 'The day is stopped'
-    : step.step === 'done' ? 'That is the list'
+    : step.step === 'done' ? "That's the list"
     : 'The plan'
   return screen({
     kicker: plan.operator.label,
