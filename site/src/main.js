@@ -27,8 +27,9 @@ const state = {
   dismissedNotices: [],
   boundaries: [],
   boundaryKey: '',
-  armedAt: 0,
+  watchedBoundary: null,
   hiddenAt: 0,
+  operatorDraft: null,
   timerRegistered: '',
   timerReason: '',
   pollRegistered: '',
@@ -152,6 +153,10 @@ function armToast() {
     state.error = ''
     state.notice = ''
     state.toastText = ''
+    if (operatorEntryBusy()) {
+      document.querySelector('#screen .toasts')?.remove()
+      return
+    }
     draw()
   }, 4000)
 }
@@ -178,10 +183,9 @@ function rememberMove(plan) {
   const list = plan?.boundaries || []
   const key = boundaryKey(list)
   state.jobEdgeNotify = plan?.settings?.jobEdgeNotify === 'notify' ? 'notify' : 'silent'
+  state.boundaries = list
   if (key !== state.boundaryKey) {
     state.boundaryKey = key
-    state.boundaries = list
-    state.armedAt = Date.now()
     armMoveTimer('plan')
   }
   evaluateMove('plan')
@@ -190,16 +194,20 @@ function rememberMove(plan) {
 function evaluateMove(why) {
   if (!operatorView()) return
   const now = Date.now()
-  const visible = document.visibilityState !== 'hidden'
-  const dismissed = state.dismissedNotices
+  // A phone can keep reporting the page as hidden while the operator is looking
+  // at it. That report only counts after a real hide. Silent and OS permission
+  // are not consulted: the in-app notice stays on.
+  const reportedHidden = document.visibilityState === 'hidden'
+  const visible = why === 'hidden' ? false : !(reportedHidden && state.hiddenAt)
   const decision = chooseMoveNotice({
     boundaries: state.boundaries,
     now,
-    armedAt: state.armedAt,
+    watchedId: state.watchedBoundary,
     hiddenAt: state.hiddenAt,
     visible,
-    dismissed,
+    dismissed: state.dismissedNotices,
   })
+  state.watchedBoundary = decision.watch
   state.moveEval = { now, decision, why }
   const next = decision.next
   console.log(`[move] checked=${new Date(now).toISOString()} trigger=${next ? new Date(next.epoch).toISOString() : 'none'} edmonton=${next?.iso || 'none'} fired=${Boolean(decision.fire)} why=${decision.reason}`)
@@ -247,6 +255,7 @@ function mountDebug() {
     `Channel in-app always on; OS ${permission}; push ${state.pushOn ? 'on' : 'off'}; reminders ${reminders}`,
     `View operator ${state.me?.operatorId || '—'}`,
     `Trigger operator ${next?.operatorId || decision?.fire?.operatorId || '—'}`,
+    `Watch ${state.watchedBoundary || '—'} page ${document.visibilityState}`,
     `Last check ${decision?.reason || '—'} (${state.moveEval?.why || '—'})`,
   ]
   const text = lines.join('\n')
@@ -305,9 +314,69 @@ function watchOperator() {
   if (!state.pollTimer) armPoll()
 }
 
+function operatorEditing() {
+  const active = document.activeElement
+  if (!active || !active.closest || !active.closest('#screen')) return false
+  if (!/^(INPUT|TEXTAREA|SELECT)$/.test(active.tagName)) return false
+  return active.type !== 'hidden'
+}
+
+function operatorEntryOpen() {
+  const root = document.querySelector('#screen')
+  if (!root) return false
+  return Boolean(root.querySelector('form[data-form="end-reading"], form[data-form="start-reading"], form[data-form="swap"], textarea[data-site-comment]'))
+}
+
+function operatorFormKey() {
+  const root = document.querySelector('#screen')
+  if (!root) return ''
+  const form = root.querySelector('form[data-form]')
+  const stop = root.querySelector('input[name="stopId"]')?.value || root.querySelector('[data-site-comment]')?.dataset.stop || ''
+  return `${form?.dataset.form || (root.querySelector('[data-site-comment]') ? 'comment' : '')}|${stop}|${state.shiftStep || ''}`
+}
+
+function rememberOperatorFields() {
+  const root = document.querySelector('#screen')
+  if (!root || !operatorEntryOpen()) return
+  const values = {}
+  root.querySelectorAll('input[name], textarea[name], select[name]').forEach((field) => {
+    if (field.type === 'hidden') return
+    values[field.name] = field.value
+  })
+  const comment = root.querySelector('[data-site-comment]')
+  if (comment) values.__comment = comment.value
+  state.operatorDraft = { key: operatorFormKey(), values }
+}
+
+function restoreOperatorFields() {
+  const draft = state.operatorDraft
+  const root = document.querySelector('#screen')
+  if (!draft || !root || operatorFormKey() !== draft.key) return
+  for (const [name, value] of Object.entries(draft.values)) {
+    if (name === '__comment') {
+      const comment = root.querySelector('[data-site-comment]')
+      if (comment) comment.value = value
+      continue
+    }
+    const field = root.querySelector(`[name="${name}"]`)
+    if (field && field.type !== 'hidden') field.value = value
+  }
+}
+
+function operatorEntryBusy() {
+  if (!operatorEntryOpen()) return false
+  if (operatorEditing()) return true
+  return Boolean(state.operatorDraft && state.operatorDraft.key === operatorFormKey())
+}
+
+function clearOperatorDraft() {
+  state.operatorDraft = null
+}
+
 function onVisibility() {
   if (!operatorView()) return
   if (document.visibilityState === 'hidden') {
+    rememberOperatorFields()
     state.hiddenAt = Date.now()
     evaluateMove('hidden')
     return
@@ -335,11 +404,13 @@ async function pollOperator() {
     const hadOverdue = state.overdue?.text || ''
     state.planStamp = stamp
     rememberMove(result.payload)
+    const refresh = changed || step !== state.shiftStep || hadOverdue !== (state.overdue?.text || '')
+    if (operatorEntryBusy()) return
     if (changed && Date.now() - (state.localActionAt || 0) > 2500 && !state.error) {
       state.notice = 'The plan was updated.'
       state.toastText = ''
     }
-    if (changed || step !== state.shiftStep || hadOverdue !== (state.overdue?.text || '')) {
+    if (refresh) {
       state.shiftStep = step
       await draw()
     }
@@ -365,6 +436,7 @@ async function draw() {
   } catch (error) {
     screenEl().innerHTML = `<p class="banner">${esc(error.message || 'The screen could not load.')}</p>`
   }
+  restoreOperatorFields()
   armToast()
   watchOperator()
   watchMove()
@@ -2306,6 +2378,7 @@ const actions = {
       readings: { hours: numberOrNull(data.hours), km: numberOrNull(data.km) },
     } })
     if (result.status !== 200) return fail(result.payload.error)
+    clearOperatorDraft()
     go('#/operator', 'Starting reading saved.')
   },
   async 'finish-site'(button) {
@@ -2316,6 +2389,7 @@ const actions = {
     if (result.status !== 200) return fail(result.payload.error)
     state.siteComment = ''
     state.commentFor = ''
+    clearOperatorDraft()
     go('#/operator', button.dataset.outcome === 'partial' ? 'Partly done. It goes back on the plan later.' : 'The site is complete.')
   },
   'open-swap'(button) {
@@ -2329,6 +2403,7 @@ const actions = {
       readings: { hours: numberOrNull(data.hours), km: numberOrNull(data.km) },
     } })
     if (result.status !== 200) return fail(result.payload.error)
+    clearOperatorDraft()
     go('#/operator', 'Ending reading saved.')
   },
   'toggle-timeline'(button) {
@@ -2462,11 +2537,13 @@ const actions = {
   async 'meter-start'(data) {
     const result = await api('/api/meters/start', { method: 'POST', body: { stopId: data.stopId, machineId: data.machineId, operatorId: currentOperatorId(), readings: { hours: numberOrNull(data.hours), km: numberOrNull(data.km) } } })
     if (result.status !== 200) return fail(result.payload.error)
+    clearOperatorDraft()
     go(`#/operator/stop/${data.stopId}`, 'Starting reading saved.')
   },
   async 'meter-end'(data) {
     const result = await api('/api/meters/end', { method: 'POST', body: { stopId: data.stopId, machineId: data.machineId, operatorId: currentOperatorId(), readings: { hours: numberOrNull(data.hours), km: numberOrNull(data.km) } } })
     if (result.status !== 200) return fail(result.payload.error)
+    clearOperatorDraft()
     go(`#/operator/stop/${data.stopId}`, 'Ending reading saved.')
   },
   async 'set-sand'(button) {
@@ -2490,6 +2567,7 @@ const actions = {
       siteComment: state.siteComment || '',
     } })
     if (result.status !== 200) return fail(result.payload.error)
+    clearOperatorDraft()
     go(`#/operator/stop/${data.stopId}`, 'Swap recorded. Nothing was sent.')
   },
 }
@@ -2516,6 +2594,7 @@ document.addEventListener('click', (event) => {
 document.addEventListener('input', (event) => {
   const input = event.target
   if (!(input instanceof HTMLElement)) return
+  if (input.closest('#screen') && operatorEntryOpen()) rememberOperatorFields()
   if (input.dataset.siteComment != null) {
     state.siteComment = input.value
     state.commentFor = input.dataset.stop || state.commentFor

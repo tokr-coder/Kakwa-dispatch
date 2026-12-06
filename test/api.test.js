@@ -1638,38 +1638,49 @@ test('the open operator view shows one fresh move notice and skips a stale burst
   const boundary = (epoch, id, kind = 'leave') => ({ id, epoch, kind, text: id, operatorId: 'op-1' })
   const now = 1_000_000
   const waiting = chooseMoveNotice({
-    boundaries: [boundary(now + 5000, 'a')], now, armedAt: now - 1000, hiddenAt: 0, visible: true, dismissed: [],
+    boundaries: [boundary(now + 5000, 'a')], now, watchedId: null, hiddenAt: 0, visible: true, dismissed: [],
   })
   assert.equal(waiting.reason, 'waiting')
   assert.equal(waiting.fire, null)
+  assert.equal(waiting.watch, 'a')
   const due = chooseMoveNotice({
-    boundaries: [boundary(now - 1000, 'a')], now, armedAt: now - 5000, hiddenAt: 0, visible: true, dismissed: [],
+    boundaries: [boundary(now - 1000, 'a')], now, watchedId: 'a', hiddenAt: 0, visible: true, dismissed: [],
   })
   assert.equal(due.reason, 'on time')
   assert.equal(due.fire.id, 'a')
+  const late = chooseMoveNotice({
+    boundaries: [boundary(now - 3 * 60 * 1000, 'a')], now, watchedId: 'a', hiddenAt: 0, visible: true, dismissed: [],
+  })
+  assert.equal(late.reason, 'on time')
+  assert.equal(late.fire.id, 'a')
   const stale = chooseMoveNotice({
-    boundaries: [boundary(now - 60000, 'a')], now, armedAt: now - 1000, hiddenAt: 0, visible: true, dismissed: [],
+    boundaries: [boundary(now - 60000, 'a')], now, watchedId: null, hiddenAt: 0, visible: true, dismissed: [],
   })
   assert.equal(stale.reason, 'stale')
   assert.equal(stale.fire, null)
   const refocus = chooseMoveNotice({
-    boundaries: [boundary(now - 30000, 'a')], now, armedAt: now - 60000, hiddenAt: now - 40000, visible: true, dismissed: [],
+    boundaries: [boundary(now - 30000, 'a')], now, watchedId: 'a', hiddenAt: now - 40000, visible: true, dismissed: [],
   })
   assert.equal(refocus.reason, 'refocus')
   assert.equal(refocus.fire.id, 'a')
   const batch = chooseMoveNotice({
     boundaries: [boundary(now - 50000, 'a'), boundary(now - 20000, 'b')],
-    now, armedAt: now - 80000, hiddenAt: now - 70000, visible: true, dismissed: [],
+    now, watchedId: 'a', hiddenAt: now - 70000, visible: true, dismissed: [],
   })
   assert.equal(batch.reason, 'expired batch')
   assert.equal(batch.fire, null)
   const hidden = chooseMoveNotice({
-    boundaries: [boundary(now - 1000, 'a')], now, armedAt: now - 5000, hiddenAt: 0, visible: false, dismissed: [],
+    boundaries: [boundary(now - 1000, 'a')], now, watchedId: 'a', hiddenAt: 0, visible: false, dismissed: [],
   })
   assert.equal(hidden.reason, 'hidden')
+  assert.equal(hidden.fire, null)
+  const armed = chooseMoveNotice({
+    boundaries: [boundary(now + 1000, 'start', 'start'), boundary(now + 1000, 'leave', 'leave')],
+    now, watchedId: null, hiddenAt: 0, visible: true, dismissed: [],
+  })
   const same = chooseMoveNotice({
     boundaries: [boundary(now - 1000, 'start', 'start'), boundary(now - 1000, 'leave', 'leave')],
-    now, armedAt: now - 5000, hiddenAt: 0, visible: true, dismissed: [],
+    now, watchedId: armed.watch, hiddenAt: 0, visible: true, dismissed: [],
   })
   assert.equal(same.reason, 'on time')
   assert.equal(same.fire.id, 'leave')
