@@ -164,7 +164,7 @@ function armToast() {
 function noticeFromHash() {
   const { path, params } = pathOf()
   const notice = params.get('notice')
-  if (!notice || state.me?.role !== 'operator' || path !== '/operator') return
+  if (!notice || path !== '/operator' || !operatorView()) return
   state.overdue = { stopId: `push:${notice}`, text: notice }
   mountOverdue()
   history.replaceState(null, '', '#/operator')
@@ -172,7 +172,10 @@ function noticeFromHash() {
 
 function operatorView() {
   const { path } = pathOf()
-  return state.me?.role === 'operator' && (path === '/operator' || path.startsWith('/operator/'))
+  const onOperator = path === '/operator' || path.startsWith('/operator/')
+  if (!onOperator || !state.me) return false
+  if (state.me.role === 'operator') return true
+  return state.me.role === 'dispatcher' && Boolean(state.actingAs)
 }
 
 function boundaryKey(list) {
@@ -209,62 +212,15 @@ function evaluateMove(why) {
   })
   state.watchedBoundary = decision.watch
   state.moveEval = { now, decision, why }
-  const next = decision.next
-  console.log(`[move] checked=${new Date(now).toISOString()} trigger=${next ? new Date(next.epoch).toISOString() : 'none'} edmonton=${next?.iso || 'none'} fired=${Boolean(decision.fire)} why=${decision.reason}`)
   if (decision.fire && state.overdue?.stopId !== decision.fire.id) {
     state.overdue = { stopId: decision.fire.id, text: decision.fire.text }
     mountOverdue()
   }
-  mountDebug()
-}
-
-function edmontonNowLabel(date = new Date()) {
-  const wall = new Date(date.getTime() - 6 * 60 * 60 * 1000)
-  const pad = (value) => String(value).padStart(2, '0')
-  return `${wall.getUTCFullYear()}-${pad(wall.getUTCMonth() + 1)}-${pad(wall.getUTCDate())} ${pad(wall.getUTCHours())}:${pad(wall.getUTCMinutes())}:${pad(wall.getUTCSeconds())}`
-}
-
-function mountDebug() {
-  if (!operatorView()) {
-    document.getElementById('move-debug')?.remove()
-    return
-  }
-  let node = document.getElementById('move-debug')
-  if (!node) {
-    node = document.createElement('aside')
-    node.id = 'move-debug'
-    document.body.appendChild(node)
-  }
-  const now = new Date()
-  const decision = state.moveEval?.decision
-  const next = decision?.next
-  const permission = typeof Notification === 'undefined' ? 'unsupported' : Notification.permission
-  const reminders = state.jobEdgeNotify === 'notify' ? 'Notify' : 'Silent'
-  const lines = [
-    'Move debug (temporary)',
-    `App now local ${now.toString()}`,
-    `App now Edmonton ${edmontonNowLabel(now)}`,
-    `App now UTC ${now.toISOString()}`,
-    'Offset in use -06:00',
-    next
-      ? `Next trigger ${next.kind} ${next.iso} / UTC ${new Date(next.epoch).toISOString()}`
-      : 'Next trigger none',
-    `Timer interval 1s, registered ${state.timerRegistered || '—'} on ${state.timerReason || '—'}`,
-    `Poll interval 10s, registered ${state.pollRegistered || '—'}`,
-    'Re-register on plan change and focus',
-    `Channel in-app always on; OS ${permission}; push ${state.pushOn ? 'on' : 'off'}; reminders ${reminders}`,
-    `View operator ${state.me?.operatorId || '—'}`,
-    `Trigger operator ${next?.operatorId || decision?.fire?.operatorId || '—'}`,
-    `Watch ${state.watchedBoundary || '—'} page ${document.visibilityState}`,
-    `Last check ${decision?.reason || '—'} (${state.moveEval?.why || '—'})`,
-  ]
-  const text = lines.join('\n')
-  if (node.textContent !== text) node.textContent = text
 }
 
 function mountOverdue() {
   let node = document.getElementById('overdue')
-  const show = state.me?.role === 'operator' && state.overdue?.text && !state.dismissedNotices.includes(state.overdue.stopId)
+  const show = operatorView() && state.overdue?.text && !state.dismissedNotices.includes(state.overdue.stopId)
   if (!show) {
     node?.remove()
     return
@@ -299,7 +255,6 @@ function watchMove() {
   if (!operatorView()) {
     clearInterval(state.moveTimer)
     state.moveTimer = 0
-    document.getElementById('move-debug')?.remove()
     return
   }
   if (!state.moveTimer) armMoveTimer(state.timerReason || 'load')
@@ -316,30 +271,38 @@ function watchOperator() {
 
 function operatorEditing() {
   const active = document.activeElement
-  if (!active || !active.closest || !active.closest('#screen')) return false
+  if (!active || !active.closest) return false
+  if (!active.closest('#screen') && !active.closest('#reading-modal')) return false
   if (!/^(INPUT|TEXTAREA|SELECT)$/.test(active.tagName)) return false
   return active.type !== 'hidden'
+}
+
+function entryForm() {
+  const root = document.querySelector('#screen')
+  if (!root) return null
+  return root.querySelector('form[data-form="end-reading"], form[data-form="start-reading"], form[data-form="swap"]')
 }
 
 function operatorEntryOpen() {
   const root = document.querySelector('#screen')
   if (!root) return false
-  return Boolean(root.querySelector('form[data-form="end-reading"], form[data-form="start-reading"], form[data-form="swap"], textarea[data-site-comment]'))
+  return Boolean(entryForm() || root.querySelector('textarea[data-site-comment]'))
 }
 
 function operatorFormKey() {
   const root = document.querySelector('#screen')
   if (!root) return ''
-  const form = root.querySelector('form[data-form]')
-  const stop = root.querySelector('input[name="stopId"]')?.value || root.querySelector('[data-site-comment]')?.dataset.stop || ''
-  return `${form?.dataset.form || (root.querySelector('[data-site-comment]') ? 'comment' : '')}|${stop}|${state.shiftStep || ''}`
+  const form = entryForm()
+  const stop = form?.querySelector('input[name="stopId"]')?.value || root.querySelector('[data-site-comment]')?.dataset.stop || ''
+  const kind = form?.dataset.form || (root.querySelector('[data-site-comment]') ? 'comment' : '')
+  return `${kind}|${stop}|${state.shiftStep || ''}`
 }
 
 function rememberOperatorFields() {
   const root = document.querySelector('#screen')
   if (!root || !operatorEntryOpen()) return
   const values = {}
-  root.querySelectorAll('input[name], textarea[name], select[name]').forEach((field) => {
+  entryForm()?.querySelectorAll('input[name], textarea[name], select[name]').forEach((field) => {
     if (field.type === 'hidden') return
     values[field.name] = field.value
   })
@@ -352,21 +315,29 @@ function restoreOperatorFields() {
   const draft = state.operatorDraft
   const root = document.querySelector('#screen')
   if (!draft || !root || operatorFormKey() !== draft.key) return
+  const form = entryForm()
   for (const [name, value] of Object.entries(draft.values)) {
     if (name === '__comment') {
       const comment = root.querySelector('[data-site-comment]')
       if (comment) comment.value = value
       continue
     }
-    const field = root.querySelector(`[name="${name}"]`)
+    const field = form?.querySelector(`[name="${name}"]`)
     if (field && field.type !== 'hidden') field.value = value
   }
 }
 
 function operatorEntryBusy() {
+  if (document.getElementById('reading-modal')) return true
   if (!operatorEntryOpen()) return false
   if (operatorEditing()) return true
   return Boolean(state.operatorDraft && state.operatorDraft.key === operatorFormKey())
+}
+
+function focusReading() {
+  const modal = document.getElementById('reading-modal')
+  if (!modal || modal.contains(document.activeElement)) return
+  modal.querySelector('input:not([type="hidden"])')?.focus()
 }
 
 function clearOperatorDraft() {
@@ -390,12 +361,10 @@ function onVisibility() {
 }
 
 async function pollOperator() {
-  if (state.polling || state.me?.role !== 'operator') return
-  const { path } = pathOf()
-  if (path !== '/operator' && !path.startsWith('/operator/')) return
+  if (state.polling || !operatorView()) return
   state.polling = true
   try {
-    const result = await api(shiftQuery(`/api/operator?date=${state.date}&operatorId=${state.me.operatorId}`))
+    const result = await api(shiftQuery(`/api/operator?date=${state.date}&operatorId=${currentOperatorId()}`))
     if (result.status !== 200) return
     const stamp = planStamp(result.payload)
     const previous = state.planStamp
@@ -437,12 +406,12 @@ async function draw() {
     screenEl().innerHTML = `<p class="banner">${esc(error.message || 'The screen could not load.')}</p>`
   }
   restoreOperatorFields()
+  focusReading()
   armToast()
   watchOperator()
   watchMove()
   noticeFromHash()
   mountOverdue()
-  mountDebug()
 }
 
 document.addEventListener('visibilitychange', onVisibility)
@@ -1525,34 +1494,22 @@ function readingFields(machine, ending) {
   return hours + km
 }
 
-function workGlance(plan, brief, machine) {
-  const stop = (plan.stops || []).find((item) => item.id === brief.id) || {}
+function currentSiteFacts(step, stop) {
+  const machine = step.machine
   const seat = (stop.crew || []).find((item) => item.operatorId === currentOperatorId())
   const started = stop.clockInLabel || stop.startedLabel || ''
-  const end = clockLabel(stop.windowEnd)
-  const leave = stop.releaseLabel ? `<p>Leave at ${esc(stop.releaseLabel)}</p>` : ''
+  const leave = stop.releaseAt ? `<p>Leave at ${esc(clockLabel(stop.releaseAt))}</p>` : ''
   const team = seat?.switchTo ? `Team ${seat.switchTo}` : 'another team'
   const job = seat?.releaseLabel ? `<p>Switch to ${esc(team)} at ${esc(seat.releaseLabel)}</p>` : ''
-  return `<div class="glance">
-    ${brief.isReturn || stop.isReturn ? '<p class="muted">Same site, coming back.</p>' : ''}
+  const others = (stop.crew || []).filter((item) => item.operatorId !== currentOperatorId()).map((item) => item.operatorLabel)
+  return `${stop.isReturn ? '<p class="muted">Same site, coming back.</p>' : ''}
     <p><span class="muted">Hazards</span> ${esc(stop.hazards || 'None')}</p>
     <p><span class="muted">Notes</span> ${esc(stop.notes || 'None')}</p>
     ${machine?.code ? `<p><span class="muted">Machine</span> ${esc(machine.code)}</p>` : ''}
     <p><span class="muted">Started</span> ${esc(started || '—')}</p>
-    <p><span class="muted">Should end</span> ${esc(end || '—')}</p>
+    <p><span class="muted">Should end</span> ${esc(clockLabel(stop.windowEnd) || '—')}</p>
     ${leave}${job}
-  </div>`
-}
-
-function stepTitle(step) {
-  if (step.step === 'machine') return 'Which machine are you using?'
-  if (step.step === 'start') return `${step.site?.isReturn ? 'Return to ' : 'Start '}${step.site?.siteName || 'the site'}`
-  if (step.step === 'start-meter') return 'Starting reading'
-  if (step.step === 'finish') return step.site?.siteName || 'This site'
-  if (step.step === 'end-meter') return 'Ending reading'
-  if (step.step === 'done') return 'That is the list'
-  if (step.step === 'stopped') return 'The day is stopped'
-  return 'Your sites'
+    <p><span class="muted">With you</span> ${esc(others.length ? others.join(', ') : 'Just you')}</p>`
 }
 
 function clockLabel(value) {
@@ -1570,13 +1527,25 @@ function openTimelineId(nextId) {
   return state.timelineOpenId ?? nextId
 }
 
+function finishActions(step, stop) {
+  const site = step.site || stop
+  const sand = site.workflow === 'sanding' ? (state.catalog?.sandSteps || []).map((item) => `<button class="tap" type="button" data-act="set-sand" data-id="${esc(site.id)}" data-yards="${item.yards}"><span class="tap-title">${esc(item.label)}</span></button>`).join('') : ''
+  const haul = site.workflow === 'hauling' ? `<button class="tap" type="button" data-act="add-load" data-id="${esc(site.id)}"><span class="tap-title">Add a load</span></button>` : ''
+  return `${closeOutNote(step)}
+    ${sand}${haul}
+    <label class="field"><span>Comment</span><textarea data-site-comment data-stop="${esc(site.id)}">${esc(state.siteComment || '')}</textarea></label>
+    <button type="button" class="primary done" data-act="finish-site" data-id="${esc(site.id)}" data-outcome="complete"><span class="tap-title">Done</span><span class="done-line">The site is complete</span></button>
+    <button type="button" class="tap" data-act="finish-site" data-id="${esc(site.id)}" data-outcome="partial"><span class="tap-title">Partly done</span><span class="muted">It goes back on the plan later.</span></button>
+    <button type="button" class="tap" data-act="open-swap" data-id="${esc(site.id)}"><span class="tap-title">Swap machine</span></button>`
+}
+
 function operatorTimeline(plan, step, canStart) {
   const nextId = step.site?.id || ''
   const me = currentOperatorId()
   return `<div class="timeline">${plan.stops.map((stop) => {
-    const open = openTimelineId(nextId) === stop.id
     const done = Boolean(stop.endedAt)
     const working = !done && stop.id === nextId && ['start-meter', 'finish', 'end-meter'].includes(step.step)
+    const open = working || openTimelineId(nextId) === stop.id
     const name = stop.isReturn ? `Return · ${stop.siteName}` : stop.siteName
     const begin = stop.expectedStart || stop.windowStart
     const leaveAt = stop.releaseAt
@@ -1586,22 +1555,45 @@ function operatorTimeline(plan, step, canStart) {
         ? `${clockLabel(stop.windowStart)} · leave ${clockLabel(leaveAt)}`
         : `${clockLabel(begin)}–${clockLabel(stop.windowEnd)}`
     const others = (stop.crew || []).filter((seat) => seat.operatorId !== me).map((seat) => seat.operatorLabel)
-    return `<div class="timeline-stop${working ? ' is-current' : ''}">
-      <button type="button" class="line-toggle" data-act="toggle-timeline" data-id="${esc(stop.id)}" data-next="${esc(nextId)}" aria-expanded="${open ? 'true' : 'false'}" aria-current="${working ? 'true' : 'false'}" aria-label="${esc(name)}, ${working ? 'current site, ' : ''}${open ? 'hide' : 'show'} details">
-        <span class="line-copy"><span class="line-name">${working ? '<span class="now">Now</span>' : ''}${esc(name)}</span><span class="line-when">${esc(when)}</span></span>
-        <span class="line-mark" aria-hidden="true">${open ? 'Hide' : 'Show'}</span>
-      </button>
-      ${open ? `<div class="line-card">
-        <p>Expected start ${esc(clockLabel(stop.expectedStart || stop.windowStart))}</p>
+    const head = `<span class="line-copy"><span class="line-name">${working ? '<span class="now">Now</span>' : ''}${esc(name)}</span><span class="line-when">${esc(when)}</span></span>`
+    const toggle = working
+      ? `<div class="line-toggle" aria-current="true">${head}</div>`
+      : `<button type="button" class="line-toggle" data-act="toggle-timeline" data-id="${esc(stop.id)}" data-next="${esc(nextId)}" aria-expanded="${open ? 'true' : 'false'}" aria-label="${esc(name)}, ${open ? 'hide' : 'show'} details">${head}<span class="line-mark" aria-hidden="true">${open ? 'Hide' : 'Show'}</span></button>`
+    const body = working
+      ? `${currentSiteFacts(step, stop)}${step.step === 'finish' ? finishActions(step, stop) : ''}`
+      : `<p>Expected start ${esc(clockLabel(stop.expectedStart || stop.windowStart))}</p>
         ${stop.joinTeam ? `<p>Join team ${esc(stop.joinTeam)} at ${esc(clockLabel(stop.expectedStart))}</p>` : ''}
         ${leaveAt ? `<p>Leave at ${esc(clockLabel(leaveAt))}</p>` : `<p>Expected end ${esc(clockLabel(stop.windowEnd))}</p>`}
         <p><span class="muted">Hazards</span> ${esc(stop.hazards || 'None')}</p>
         <p><span class="muted">Notes</span> ${esc(stop.notes || 'None')}</p>
         <p><span class="muted">With you</span> ${esc(others.length ? others.join(', ') : 'Just you')}</p>
-        ${done || !canStart ? '' : `<button type="button" class="primary" data-act="start-site" data-id="${esc(stop.id)}" data-name="${esc(stop.siteName)}">Start ${esc(name)}</button>`}
-      </div>` : ''}
+        ${done || !canStart ? '' : `<button type="button" class="primary" data-act="start-site" data-id="${esc(stop.id)}" data-name="${esc(stop.siteName)}">Start ${esc(name)}</button>`}`
+    return `<div class="timeline-stop${working ? ' is-current' : ''}">
+      ${toggle}
+      ${open ? `<div class="line-card">${body}</div>` : ''}
     </div>`
   }).join('')}</div>`
+}
+
+function readingModal(step) {
+  const site = step.site
+  const machine = step.machine
+  const ending = step.step === 'end-meter'
+  if (!site || !machine || (step.step !== 'start-meter' && step.step !== 'end-meter')) return ''
+  const name = site.isReturn ? `Return · ${site.siteName}` : site.siteName
+  return `<div class="modal-back" id="reading-modal">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="reading-title">
+      <p id="reading-title" class="reading-title">${ending ? 'Ending reading' : 'Starting reading'}</p>
+      <p>${esc(name)}</p>
+      ${machine.code ? `<p class="machine-code">${esc(machine.code)}</p>` : ''}
+      ${closeOutNote(step)}
+      <form class="stack" data-form="${ending ? 'end-reading' : 'start-reading'}">
+        <input type="hidden" name="stopId" value="${esc(site.id)}"><input type="hidden" name="machineId" value="${esc(machine.id)}">
+        ${readingFields(machine, ending)}
+        <button class="primary" type="submit">${ending ? 'Save ending reading' : 'Confirm starting reading'}</button>
+      </form>
+    </div>
+  </div>`
 }
 
 function wizardBody(plan) {
@@ -1615,7 +1607,13 @@ function wizardBody(plan) {
       <p class="kicker">The plan</p>
       ${operatorTimeline(plan, step, false)}`
   }
-  const planBelow = operatorTimeline(plan, step, step.step === 'start')
+  if (step.step === 'finish' && site && state.commentFor !== site.id) {
+    const noted = (plan.stops || []).find((item) => item.id === site.id) || {}
+    state.commentFor = site.id
+    state.siteComment = noted.driverNote || ''
+  }
+  const showPlanLabel = step.step === 'machine' || step.step === 'done'
+  const planBelow = `${showPlanLabel ? '<p class="kicker">The plan</p>' : ''}${operatorTimeline(plan, step, step.step === 'start')}`
   if (step.step === 'machine') {
     const picker = machine
       ? `<p>Confirm the machine you are using.</p><button type="button" class="tap" data-act="claim-machine" data-id="${esc(machine.id)}" data-code="${esc(machine.code)}"><span class="tap-title">${esc(machine.code)}</span></button>`
@@ -1626,46 +1624,15 @@ function wizardBody(plan) {
           ? group.machines.map((item) => `<button type="button" class="tap" data-act="claim-machine" data-id="${esc(item.id)}" data-code="${esc(item.code)}"><span class="tap-title">${esc(item.code)}</span><span class="muted">${esc(group.label)}</span></button>`).join('')
           : `<p class="muted">No ${esc(group.label.toLowerCase())} is free.</p>`).join('')
       })()
-    return `${picker}<p class="kicker">The plan</p>${planBelow}`
+    return `${picker}${planBelow}`
   }
   if (step.step === 'start' || step.step === 'done') {
     return `${step.step === 'done' ? '<p class="ok">That is the list.</p>' : ''}${planBelow}`
   }
-  if (step.step === 'start-meter' && site && machine) {
-    return `${closeOutNote(step)}<form class="stack" data-form="start-reading">
-        <input type="hidden" name="stopId" value="${esc(site.id)}"><input type="hidden" name="machineId" value="${esc(machine.id)}">
-        ${readingFields(machine, false)}
-        <button class="primary" type="submit">Confirm starting reading</button>
-      </form>
-      <p class="kicker">The plan</p>
-      ${planBelow}`
+  if ((step.step === 'start-meter' || step.step === 'end-meter') && site && machine) {
+    return `${planBelow}${readingModal(step)}`
   }
-  if (step.step === 'finish' && site) {
-    const sand = site.workflow === 'sanding' ? (state.catalog?.sandSteps || []).map((item) => `<button class="tap" type="button" data-act="set-sand" data-id="${esc(site.id)}" data-yards="${item.yards}"><span class="tap-title">${esc(item.label)}</span></button>`).join('') : ''
-    const haul = site.workflow === 'hauling' ? `<button class="tap" type="button" data-act="add-load" data-id="${esc(site.id)}"><span class="tap-title">Add a load</span></button>` : ''
-    const stop = (plan.stops || []).find((item) => item.id === site.id) || {}
-    if (state.commentFor !== site.id) {
-      state.commentFor = site.id
-      state.siteComment = stop.driverNote || ''
-    }
-    return `${closeOutNote(step)}${workGlance(plan, site, machine)}
-      ${sand}${haul}
-      <label class="field"><span>Comment</span><textarea data-site-comment data-stop="${esc(site.id)}">${esc(state.siteComment || '')}</textarea></label>
-      <button type="button" class="primary done" data-act="finish-site" data-id="${esc(site.id)}" data-outcome="complete"><span class="tap-title">Done</span><span class="done-line">The site is complete</span></button>
-      <button type="button" class="tap" data-act="finish-site" data-id="${esc(site.id)}" data-outcome="partial"><span class="tap-title">Partly done</span><span class="muted">It goes back on the plan later.</span></button>
-      <button type="button" class="tap" data-act="open-swap" data-id="${esc(site.id)}"><span class="tap-title">Swap machine</span></button>
-      <p class="kicker">The plan</p>
-      ${planBelow}`
-  }
-  if (step.step === 'end-meter' && site && machine) {
-    return `${closeOutNote(step)}<form class="stack" data-form="end-reading">
-        <input type="hidden" name="stopId" value="${esc(site.id)}"><input type="hidden" name="machineId" value="${esc(machine.id)}">
-        ${readingFields(machine, true)}
-        <button class="primary" type="submit">Save ending reading</button>
-      </form>
-      <p class="kicker">The plan</p>
-      ${planBelow}`
-  }
+  if (step.step === 'finish' && site) return planBelow
   return `${plan.day?.triggerResult ? '' : '<p class="muted">The day has not started.</p>'}
     ${plan.stops.map((stop) => `<p class="tap"><span class="tap-title">${esc(stop.isReturn ? `Return · ${stop.siteName}` : stop.siteName)}</span><span class="muted">${esc(stop.windowLabel)}</span></p>`).join('') || '<p class="empty">Nothing assigned.</p>'}
     <form class="stack" data-form="weather">
@@ -1691,12 +1658,14 @@ async function operatorHome() {
   state.shiftStep = step.step
   rememberMove(plan)
   const asDispatcher = state.me.role === 'dispatcher'
-  const onSite = step.step === 'finish'
+  const title = step.step === 'go' ? "It's a go"
+    : step.step === 'machine' ? 'Which machine are you using?'
+    : step.step === 'stopped' ? 'The day is stopped'
+    : step.step === 'done' ? 'That is the list'
+    : 'The plan'
   return screen({
-    kicker: onSite && !asDispatcher ? '' : plan.operator.label,
-    title: step.finishedBy?.length && (step.step === 'end-meter' || step.step === 'finish' || step.step === 'start-meter')
-      ? (step.site?.siteName || 'This site')
-      : step.step === 'go' ? "It's a go" : step.step === 'start' ? 'The plan' : stepTitle(step),
+    kicker: plan.operator.label,
+    title,
     lede: step.step === 'start' && step.site?.isReturn ? 'Same site, coming back.' : '',
     back: asDispatcher ? '#/home' : '',
     body: `${asDispatcher ? whenControl() : ''}${wizardBody(plan)}${asDispatcher ? '<button class="back" type="button" data-act="clear-acting">Switch operator</button>' : ''}`,
@@ -2514,10 +2483,18 @@ const actions = {
   },
   'act-as'(button) {
     state.actingAs = button.dataset.id
+    state.dismissedNotices = []
+    state.overdue = null
+    state.watchedBoundary = null
+    state.boundaryKey = ''
     draw()
   },
   'clear-acting'() {
     state.actingAs = ''
+    state.dismissedNotices = []
+    state.overdue = null
+    state.watchedBoundary = null
+    state.boundaryKey = ''
     draw()
   },
   async weather(data) {

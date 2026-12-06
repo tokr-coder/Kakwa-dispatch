@@ -230,8 +230,6 @@ body.signed-in .menu-btn { display: inline-flex; }
   text-transform: uppercase;
   overflow-wrap: anywhere;
 }
-.glance { display: flex; flex-direction: column; gap: 6px; min-width: 0; margin-bottom: 14px; }
-.glance p { overflow-wrap: anywhere; }
 .screen-h p, .card h2 { margin-top: 4px; }
 .card h2, .tap-title { font-size: 1.45rem; }
 .card h2 a {
@@ -447,23 +445,9 @@ body.signed-in .menu-btn { display: inline-flex; }
   padding: 16px;
   background: rgba(28, 43, 36, 0.45);
 }
-#move-debug {
-  position: fixed;
-  left: 8px;
-  right: 8px;
-  bottom: 8px;
-  z-index: 40;
-  max-height: 34vh;
-  overflow: auto;
-  margin: 0;
-  padding: 8px 10px;
-  border-radius: 10px;
-  background: rgba(255, 252, 245, 0.96);
-  color: #1c2b24;
-  font: 11px/1.35 ui-monospace, SFMono-Regular, Consolas, monospace;
-  white-space: pre-wrap;
-  box-shadow: 0 8px 24px rgba(28, 43, 36, 0.2);
-}
+#overdue { z-index: 60; }
+.reading-title { font-size: 1.35rem; font-weight: 700; }
+.modal .primary { min-height: 48px; }
 .modal {
   width: min(100%, 420px);
   display: flex;
