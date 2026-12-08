@@ -1506,11 +1506,14 @@ async function account() {
   })
 }
 
-function closeOutNote(step) {
-  const names = step.finishedBy || []
-  if (!names.length) return ''
-  const who = names.length === 1 ? names[0] : `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`
-  return `<p class="banner">${esc(who)} already finished this site. You still need to close it out.</p>`
+function companyLines(stop) {
+  const me = currentOperatorId()
+  const others = (stop.crew || []).filter((item) => item.operatorId !== me)
+  const left = others.filter((item) => item.closedAt).map((item) => item.operatorLabel)
+  const here = others.filter((item) => !item.closedAt).map((item) => item.operatorLabel)
+  const who = left.length === 1 ? left[0] : left.length ? `${left.slice(0, -1).join(', ')} and ${left.at(-1)}` : ''
+  const gone = who ? `<p>${esc(who)} ${left.length === 1 ? 'has' : 'have'} left.</p>` : ''
+  return `<p><span class="muted">With you</span> ${esc(here.length ? here.join(', ') : 'Just you')}</p>${gone}`
 }
 
 function readingFields(machine, ending) {
@@ -1526,7 +1529,6 @@ function currentSiteFacts(step, stop) {
   const leave = stop.releaseAt ? `<p>Leave at ${esc(clockLabel(stop.releaseAt))}</p>` : ''
   const team = seat?.switchTo ? `Team ${seat.switchTo}` : 'another team'
   const job = seat?.releaseLabel ? `<p>Switch to ${esc(team)} at ${esc(seat.releaseLabel)}</p>` : ''
-  const others = (stop.crew || []).filter((item) => item.operatorId !== currentOperatorId()).map((item) => item.operatorLabel)
   return `${stop.isReturn ? '<p class="muted">Same site, coming back.</p>' : ''}
     <p><span class="muted">Hazards</span> ${esc(stop.hazards || 'None')}</p>
     <p><span class="muted">Notes</span> ${esc(stop.notes || 'None')}</p>
@@ -1534,7 +1536,7 @@ function currentSiteFacts(step, stop) {
     <p><span class="muted">Started</span> ${esc(started || '—')}</p>
     <p><span class="muted">Should end</span> ${esc(clockLabel(stop.windowEnd) || '—')}</p>
     ${leave}${job}
-    <p><span class="muted">With you</span> ${esc(others.length ? others.join(', ') : 'Just you')}</p>`
+    ${companyLines(stop)}`
 }
 
 function clockLabel(value) {
@@ -1556,8 +1558,7 @@ function finishActions(step, stop) {
   const site = step.site || stop
   const sand = site.workflow === 'sanding' ? (state.catalog?.sandSteps || []).map((item) => `<button class="tap" type="button" data-act="set-sand" data-id="${esc(site.id)}" data-yards="${item.yards}"><span class="tap-title">${esc(item.label)}</span></button>`).join('') : ''
   const haul = site.workflow === 'hauling' ? `<button class="tap" type="button" data-act="add-load" data-id="${esc(site.id)}"><span class="tap-title">Add a load</span></button>` : ''
-  return `${closeOutNote(step)}
-    ${sand}${haul}
+  return `${sand}${haul}
     <label class="field"><span>Comment</span><textarea data-site-comment data-stop="${esc(site.id)}">${esc(state.siteComment || '')}</textarea></label>
     <button type="button" class="primary done" data-act="finish-site" data-id="${esc(site.id)}" data-outcome="complete"><span class="tap-title">Done</span><span class="done-line">The site is complete</span></button>
     <button type="button" class="tap" data-act="finish-site" data-id="${esc(site.id)}" data-outcome="partial"><span class="tap-title">Partly done</span><span class="muted">It goes back on the plan later.</span></button>
@@ -1566,7 +1567,6 @@ function finishActions(step, stop) {
 
 function operatorTimeline(plan, step, canStart) {
   const nextId = step.site?.id || ''
-  const me = currentOperatorId()
   return `<div class="timeline">${plan.stops.map((stop) => {
     const done = Boolean(stop.endedAt)
     const working = !done && stop.id === nextId && ['start-meter', 'finish', 'end-meter'].includes(step.step)
@@ -1579,7 +1579,6 @@ function operatorTimeline(plan, step, canStart) {
         : leaveAt
         ? `${clockLabel(stop.windowStart)} · leave ${clockLabel(leaveAt)}`
         : `${clockLabel(begin)}–${clockLabel(stop.windowEnd)}`
-    const others = (stop.crew || []).filter((seat) => seat.operatorId !== me).map((seat) => seat.operatorLabel)
     const head = `<span class="line-copy"><span class="line-name">${working ? '<span class="now">Now</span>' : ''}${esc(name)}</span><span class="line-when">${esc(when)}</span></span>`
     const toggle = working
       ? `<div class="line-toggle" aria-current="true">${head}</div>`
@@ -1591,7 +1590,7 @@ function operatorTimeline(plan, step, canStart) {
         ${leaveAt ? `<p>Leave at ${esc(clockLabel(leaveAt))}</p>` : `<p>Expected end ${esc(clockLabel(stop.windowEnd))}</p>`}
         <p><span class="muted">Hazards</span> ${esc(stop.hazards || 'None')}</p>
         <p><span class="muted">Notes</span> ${esc(stop.notes || 'None')}</p>
-        <p><span class="muted">With you</span> ${esc(others.length ? others.join(', ') : 'Just you')}</p>
+        ${companyLines(stop)}
         ${done || !canStart ? '' : `<button type="button" class="primary" data-act="start-site" data-id="${esc(stop.id)}" data-name="${esc(stop.siteName)}">Start ${esc(name)}</button>`}`
     return `<div class="timeline-stop${working ? ' is-current' : ''}">
       ${toggle}
@@ -1611,7 +1610,6 @@ function readingModal(step) {
       <p id="reading-title" class="reading-title">${ending ? 'Ending reading' : 'Starting reading'}</p>
       <p>${esc(name)}</p>
       ${machine.code ? `<p class="machine-code">${esc(machine.code)}</p>` : ''}
-      ${closeOutNote(step)}
       <form class="stack" data-form="${ending ? 'end-reading' : 'start-reading'}">
         <input type="hidden" name="stopId" value="${esc(site.id)}"><input type="hidden" name="machineId" value="${esc(machine.id)}">
         ${readingFields(machine, ending)}

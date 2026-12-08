@@ -1256,7 +1256,7 @@ test('turning notifications off removes the phone subscription', async () => {
   assert.equal(again.payload.saved, true)
 })
 
-test('one operator finishing a shared site leaves the other there to close it out', async () => {
+test('one operator finishing a shared site leaves the other there to keep working', async () => {
   const api = client()
   await api('/api/auth/login', { method: 'POST', body: { email: 'dispatcher@kakwa.example', password: 'spruce-day-shift' } })
   const date = addDays(today, 60)
@@ -1305,14 +1305,24 @@ test('one operator finishing a shared site leaves the other there to close it ou
   assert.equal(closed.payload.shiftStep.step, 'start')
   assert.equal(closed.payload.shiftStep.site.siteName.includes('Pinnacle'), true)
   const held = await second('/api/operator?date=' + date)
-  assert.equal(held.payload.shiftStep.step, 'end-meter')
+  assert.equal(held.payload.shiftStep.step, 'finish')
   assert.equal(held.payload.shiftStep.site.id, northgate)
   assert.equal(held.payload.shiftStep.finishedBy.includes('Operator 1'), true)
+  const stillHere = held.payload.stops.find((stop) => stop.id === northgate)
+  assert.equal(stillHere.endedAt, '')
+  assert.equal(stillHere.crew.find((seat) => seat.operatorId === 'op-1').closedAt.length > 0, true)
+  assert.equal(stillHere.crew.find((seat) => seat.operatorId === 'op-2').closedAt, '')
+  const firstMeter = db.prepare(`SELECT end_reading FROM meter_stints WHERE operator_id = 'op-1' AND machine_id = 'ld-19' ORDER BY started_at DESC LIMIT 1`).get()
+  const secondMeter = db.prepare(`SELECT end_reading FROM meter_stints WHERE operator_id = 'op-2' AND machine_id = 'ld-12' AND end_reading IS NULL LIMIT 1`).get()
+  assert.equal(firstMeter.end_reading, firstStart + 0.5)
+  assert.equal(secondMeter.end_reading, null)
   const board = await api('/api/plan?date=' + date)
   const shared = board.payload.stops.find((stop) => stop.id === northgate)
   assert.equal(shared.endedAt, '')
   const blocked = await second('/api/operator/start', { method: 'POST', body: { stopId: closed.payload.shiftStep.site.id } })
   assert.equal(blocked.status, 400)
+  const tooSoon = await second('/api/operator/close', { method: 'POST', body: { stopId: northgate, readings: { hours: secondStart + 0.5 } } })
+  assert.equal(tooSoon.status, 400)
   const moved = await first('/api/operator/start', { method: 'POST', body: { stopId: closed.payload.shiftStep.site.id } })
   assert.equal(moved.status, 200, moved.payload.error)
   const nextReading = await first('/api/meters/start', { method: 'POST', body: {
@@ -1320,7 +1330,11 @@ test('one operator finishing a shared site leaves the other there to close it ou
   } })
   assert.equal(nextReading.status, 200, nextReading.payload.error)
   const still = await second('/api/operator?date=' + date)
+  assert.equal(still.payload.shiftStep.step, 'finish')
   assert.equal(still.payload.shiftStep.site.id, northgate)
+  const chosen = await second('/api/operator/finish', { method: 'POST', body: { stopId: northgate, outcome: 'complete' } })
+  assert.equal(chosen.status, 200, chosen.payload.error)
+  assert.equal(chosen.payload.shiftStep.step, 'end-meter')
   const follow = await second('/api/operator/close', { method: 'POST', body: {
     stopId: northgate, readings: { hours: secondStart + 0.5 },
   } })
@@ -1336,7 +1350,7 @@ test('one operator finishing a shared site leaves the other there to close it ou
   assert.notEqual(finished.endedAt, '')
 })
 
-test('ending the shared stop early still leaves the other operator on ending hours', async () => {
+test('a shared stop marked done still leaves the other operator working', async () => {
   const api = client()
   await api('/api/auth/login', { method: 'POST', body: { email: 'dispatcher@kakwa.example', password: 'spruce-day-shift' } })
   const date = addDays(today, 61)
@@ -1376,7 +1390,7 @@ test('ending the shared stop early still leaves the other operator on ending hou
   assert.equal(closed.status, 200, closed.payload.error)
   db.prepare('UPDATE stops SET ended_at = ?, status = ? WHERE id = ?').run(new Date().toISOString(), 'done', horizon)
   const held = await second('/api/operator?date=' + date)
-  assert.equal(held.payload.shiftStep.step, 'end-meter', held.payload.shiftStep.step)
+  assert.equal(held.payload.shiftStep.step, 'finish', held.payload.shiftStep.step)
   assert.equal(held.payload.shiftStep.site.id, horizon)
   assert.equal(held.payload.shiftStep.site.siteName.includes('Horizon'), true)
   assert.equal(held.payload.shiftStep.finishedBy.includes('Operator 1'), true)
@@ -1385,6 +1399,9 @@ test('ending the shared stop early still leaves the other operator on ending hou
   const blocked = await second('/api/meters/start', { method: 'POST', body: { stopId: cedar, machineId: 'ld-07', readings: { hours: secondStart } } })
   assert.equal(blocked.status, 400)
   assert.match(blocked.payload.error, /open meter|ending hours/i)
+  const chosen = await second('/api/operator/finish', { method: 'POST', body: { stopId: horizon, outcome: 'complete' } })
+  assert.equal(chosen.status, 200, chosen.payload.error)
+  assert.equal(chosen.payload.shiftStep.step, 'end-meter')
   const follow = await second('/api/operator/close', { method: 'POST', body: { stopId: horizon, readings: { hours: secondStart + 0.4 } } })
   assert.equal(follow.status, 200, follow.payload.error)
   assert.notEqual(follow.payload.shiftStep.step, 'end-meter')

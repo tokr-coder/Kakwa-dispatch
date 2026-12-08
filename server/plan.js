@@ -1711,16 +1711,16 @@ export function operatorPlan(db, operatorId, date, shift = 'morning') {
     const join = joinedTeam(db, day, stop, operatorId)
     const seat = stop.crew.find((item) => item.operatorId === operatorId)
     const personalEnd = !stop.endedAt && seat?.closedAt ? seat.closedAt : ''
-    const owes = owesReading(stop, stint)
+    const stillWorking = Boolean(seat && !seat.closedAt && (stop.startedAt || owesReading(stop, stint)))
     return {
       ...stop,
-      endedAt: owes ? '' : (stop.endedAt || personalEnd),
+      endedAt: stillWorking ? '' : (stop.endedAt || personalEnd),
       expectedStart: join ? formatTime(join.at_minute) : stop.windowStart,
       joinTeam: join ? join.to_team : '',
       started: Boolean(clockIn),
       clockInLabel: labelClock(clockIn),
       startedLabel: labelClock(stop.startedAt),
-      endedLabel: owes ? '' : labelClock(stop.endedAt || personalEnd),
+      endedLabel: stillWorking ? '' : labelClock(stop.endedAt || personalEnd),
     }
   })
   const origin = shiftOrigin(mine.map((stop) => parseTime(stop.expectedStart) ?? parseTime(stop.windowStart)))
@@ -1832,7 +1832,7 @@ function operatorMachine(db, dayId, operatorId) {
   const open = db.prepare(`SELECT machines.* FROM crew
     JOIN stops ON stops.id = crew.stop_id
     JOIN machines ON machines.id = crew.machine_id
-    WHERE stops.day_id = ? AND crew.operator_id = ? AND stops.started_at IS NOT NULL AND stops.ended_at IS NULL AND crew.closed_at IS NULL
+    WHERE stops.day_id = ? AND crew.operator_id = ? AND stops.started_at IS NOT NULL AND crew.closed_at IS NULL
     ORDER BY stops.sort_order
     LIMIT 1`).get(dayId, operatorId)
   if (open) return open
@@ -1931,9 +1931,6 @@ function describeShift(db, operatorId, day) {
     if (saved.pending_stop_id === open.id && saved.pending_outcome) {
       return { step: 'end-meter', machine: info, site: brief, others: [], outcome: saved.pending_outcome, finishedBy }
     }
-    if (finishedBy.length && reading) {
-      return { step: 'end-meter', machine: info, site: brief, others: [], outcome: '', finishedBy }
-    }
     if (tracks && !reading) return { step: 'start-meter', machine: info, site: brief, others: [], finishedBy }
     return { step: 'finish', machine: info, site: brief, others: [], finishedBy }
   }
@@ -2003,7 +2000,7 @@ function seatFor(db, stopId, operatorId) {
 }
 
 function stillOpenFor(db, stop, operatorId) {
-  if (!stop.started_at || stop.ended_at) return false
+  if (!stop.started_at) return false
   const seat = crewFor(db, stop.id).find((item) => item.operator_id === operatorId)
   return Boolean(seat && !seat.closed_at)
 }
@@ -2207,7 +2204,7 @@ export async function startVisit(db, { stopId, operatorId }) {
   if (stop.started_at) return operatorPlan(db, operatorId, day.work_date, day.shift)
   const open = db.prepare(`SELECT stops.id FROM stops
     JOIN crew ON crew.stop_id = stops.id
-    WHERE stops.day_id = ? AND crew.operator_id = ? AND stops.started_at IS NOT NULL AND stops.ended_at IS NULL AND crew.closed_at IS NULL`).get(day.id, operatorId)
+    WHERE stops.day_id = ? AND crew.operator_id = ? AND stops.started_at IS NOT NULL AND crew.closed_at IS NULL`).get(day.id, operatorId)
   if (open) throw new HttpError(400, 'Finish the open site first.')
   const ticket = db.prepare('SELECT * FROM tickets WHERE day_id = ? AND site_id = ? AND workflow = ?').get(day.id, stop.site_id, stop.workflow)
   const edge = !ticket?.clock_in ? 'in' : ticket.clock_out && !ticket.clock_in_2 ? 'in2' : ''
@@ -2230,10 +2227,6 @@ export async function finishVisit(db, { stopId, operatorId, outcome, comment }) 
   }
   const day = db.prepare('SELECT * FROM days WHERE id = ?').get(stop.day_id)
   if (seat.closed_at) return operatorPlan(db, operatorId, day.work_date, day.shift)
-  if (stop.ended_at) {
-    if (stop.outcome === 'partial') scheduleReturn(db, stop.id, { fromOperator: true })
-    return operatorPlan(db, operatorId, day.work_date, day.shift)
-  }
   if (!stop.started_at) throw new HttpError(400, 'Start the site first.')
   const machine = seat.machine_id ? db.prepare('SELECT * FROM machines WHERE id = ?').get(seat.machine_id) : null
   const tracks = machine && (machine.track_hours === 1 || machine.track_km === 1)
@@ -2261,11 +2254,9 @@ export async function closeVisit(db, { stopId, operatorId, readings }) {
     : null
   if (mine?.closed_at && !openRow) return operatorPlan(db, operatorId, day.work_date, day.shift)
   const saved = db.prepare('SELECT * FROM operator_shifts WHERE day_id = ? AND operator_id = ?').get(day.id, operatorId)
-  const partnerDone = crew.some((item) => item.operator_id !== operatorId && item.closed_at)
-  const stillHere = stillOpenFor(db, stop, operatorId)
   const outcome = saved?.pending_stop_id === stop.id && saved.pending_outcome
     ? saved.pending_outcome
-    : ((partnerDone || stop.ended_at || (openRow && !stillHere)) ? (stop.outcome || 'complete') : '')
+    : ''
   if (!outcome) throw new HttpError(400, 'Say if the site is complete or partly done.')
   const machineId = openRow?.machine_id || operatorMachine(db, day.id, operatorId)?.id
   const open = ticket && machineId
