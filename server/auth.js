@@ -176,10 +176,10 @@ export async function loginVerify(db, response) {
   return openSession(db, user)
 }
 
-export function sessionCookie(token) {
-  return `kakwa_session=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000`
+export function sessionCookie(token, secure = false) {
+  return `kakwa_session=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000${secure ? '; Secure' : ''}`
 }
 
-export function clearCookie() {
-  return 'kakwa_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0'
+export function clearCookie(secure = false) {
+  return `kakwa_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${secure ? '; Secure' : ''}`
 }

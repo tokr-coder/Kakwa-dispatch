@@ -101,7 +101,11 @@ function tags(list = []) {
 }
 
 async function ensureCatalog() {
-  if (!state.catalog) state.catalog = (await api('/api/catalog')).payload
+  if (!state.catalog) {
+    const result = await api('/api/catalog')
+    if (result.status !== 200) throw new Error(result.payload?.error || 'The phone could not load dispatch.')
+    state.catalog = result.payload
+  }
   return state.catalog
 }
 
@@ -115,6 +119,11 @@ async function loadPlan() {
 function shiftQuery(path) {
   const join = path.includes('?') ? '&' : '?'
   return `${path}${join}shift=${state.shift}`
+}
+
+function adoptOperatorShift(plan) {
+  if (state.me?.role !== 'operator') return
+  if (plan?.shift === 'night' || plan?.shift === 'morning') state.shift = plan.shift
 }
 
 function siteById(id) {
@@ -352,6 +361,11 @@ function onVisibility() {
     evaluateMove('hidden')
     return
   }
+  catchUpOperator()
+}
+
+function catchUpOperator() {
+  if (!operatorView()) return
   armMoveTimer('focus')
   armPoll()
   pollOperator().catch(() => {}).finally(() => {
@@ -364,8 +378,15 @@ async function pollOperator() {
   if (state.polling || !operatorView()) return
   state.polling = true
   try {
-    const result = await api(shiftQuery(`/api/operator?date=${state.date}&operatorId=${currentOperatorId()}`))
-    if (result.status !== 200) return
+    const result = await api(shiftQuery(`/api/operator?date=${encodeURIComponent(state.date || '')}&operatorId=${encodeURIComponent(currentOperatorId() || '')}`))
+    if (result.status !== 200) {
+      if (!document.querySelector('#screen h1') && !operatorEntryBusy()) {
+        state.error = result.payload?.error || 'The plan did not load.'
+        await draw()
+      }
+      return
+    }
+    adoptOperatorShift(result.payload)
     const stamp = planStamp(result.payload)
     const previous = state.planStamp
     const step = result.payload.shiftStep?.step || ''
@@ -415,6 +436,10 @@ async function draw() {
 }
 
 document.addEventListener('visibilitychange', onVisibility)
+window.addEventListener('focus', () => catchUpOperator())
+window.addEventListener('pageshow', (event) => {
+  if (event.persisted) catchUpOperator()
+})
 
 async function render(path) {
   if (path === '/signin') return signin()
@@ -1634,7 +1659,7 @@ function wizardBody(plan) {
   }
   if (step.step === 'finish' && site) return planBelow
   return `${plan.day?.triggerResult ? '' : '<p class="muted">The day has not started.</p>'}
-    ${plan.stops.map((stop) => `<p class="tap"><span class="tap-title">${esc(stop.isReturn ? `Return · ${stop.siteName}` : stop.siteName)}</span><span class="muted">${esc(stop.windowLabel)}</span></p>`).join('') || '<p class="empty">Nothing assigned.</p>'}
+    ${plan.stops.map((stop) => `<p class="tap"><span class="tap-title">${esc(stop.isReturn ? `Return · ${stop.siteName}` : stop.siteName)}</span><span class="muted">${esc(stop.windowLabel)}</span></p>`).join('') || '<p class="empty">Nothing is assigned for today.</p>'}
     <form class="stack" data-form="weather">
       <label class="field"><span>Day's weather</span><input name="note" value="${esc(plan.day?.weatherNote || '')}"></label>
       <button class="primary" type="submit">Save weather</button>
@@ -1652,7 +1677,12 @@ async function operatorHome() {
     })
   }
   const operatorId = currentOperatorId()
-  const plan = (await api(shiftQuery(`/api/operator?date=${state.date}&operatorId=${operatorId}`))).payload
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(state.date || '') && /^\d{4}-\d{2}-\d{2}$/.test(state.today || '')) state.date = state.today
+  const result = await api(shiftQuery(`/api/operator?date=${encodeURIComponent(state.date || '')}&operatorId=${encodeURIComponent(operatorId || '')}`))
+  if (result.status !== 200) throw new Error(result.payload?.error || 'The plan did not load.')
+  const plan = result.payload
+  if (state.error === 'The plan did not load.') state.error = ''
+  adoptOperatorShift(plan)
   const step = plan.shiftStep || { step: 'waiting' }
   state.planStamp = planStamp(plan)
   state.shiftStep = step.step
@@ -2646,20 +2676,44 @@ window.addEventListener('hashchange', () => {
   draw()
 })
 
+let swWatching = false
+
+function watchServiceWorker() {
+  if (!('serviceWorker' in navigator) || swWatching) return
+  swWatching = true
+  let reloaded = false
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (reloaded) return
+    reloaded = true
+    location.reload()
+  })
+  navigator.serviceWorker.register('./sw.js').catch(() => {})
+}
+
 async function restoreSession() {
-  const me = await api('/api/me')
-  if (me.status === 200) {
-    state.me = me.payload.user
-    state.today = me.payload.today
-    state.date = me.payload.today
+  try {
+    const me = await api('/api/me')
+    if (me.status === 200 && me.payload?.user) {
+      state.me = me.payload.user
+      if (/^\d{4}-\d{2}-\d{2}$/.test(me.payload.today || '')) {
+        state.today = me.payload.today
+        state.date = me.payload.today
+      }
+    }
+  } catch {
+    state.error = 'The phone could not reach dispatch. Pull to refresh.'
   }
-  if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {})
   if (state.me?.role === 'operator' && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
     subscribePush().catch(() => {})
   }
   refreshPushState().catch(() => {})
   if (!location.hash) location.hash = state.me ? (state.me.role === 'dispatcher' ? '#/home' : '#/operator') : '#/signin'
-  draw()
+  try {
+    await draw()
+  } catch {
+    screenEl().innerHTML = '<p class="banner">The plan did not load. Pull to refresh.</p>'
+  }
+  watchServiceWorker()
 }
 
 restoreSession()

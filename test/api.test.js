@@ -1685,3 +1685,42 @@ test('the open operator view shows one fresh move notice and skips a stale burst
   assert.equal(same.reason, 'on time')
   assert.equal(same.fire.id, 'leave')
 })
+
+test('a phone on Morning Shift still loads a night-only plan', async () => {
+  const api = client()
+  await api('/api/auth/login', { method: 'POST', body: { email: 'dispatcher@kakwa.example', password: 'spruce-day-shift' } })
+  const date = addDays(today, 66)
+  const added = await api('/api/stops', { method: 'POST', body: {
+    date, shift: 'night', workflow: 'pushing', siteId: 'site-horizon', operatorIds: ['op-4'],
+  } })
+  assert.equal(added.status, 200, added.payload.error)
+  const operator = client()
+  await operator('/api/auth/login', { method: 'POST', body: { email: 'operator4@kakwa.example', password: 'operator-4-day' } })
+  const phone = await operator('/api/operator?date=' + date + '&shift=morning')
+  assert.equal(phone.status, 200, phone.payload.error)
+  assert.equal(phone.payload.shift, 'night')
+  assert.equal(phone.payload.stops.length, 1)
+  assert.equal(phone.payload.stops[0].siteName, 'Horizon School')
+  const asked = await operator('/api/operator?date=' + date + '&shift=night')
+  assert.equal(asked.payload.shift, 'night')
+  assert.equal(asked.payload.stops.length, 1)
+  const junk = await operator('/api/operator?date=undefined&shift=morning')
+  assert.equal(junk.status, 200, junk.payload.error)
+  assert.match(junk.payload.date, /^\d{4}-\d{2}-\d{2}$/)
+  const dispatcherView = await api('/api/operator?date=' + date + '&shift=morning&operatorId=op-4')
+  assert.equal(dispatcherView.status, 200, dispatcherView.payload.error)
+  assert.equal(dispatcherView.payload.shift, 'morning')
+  assert.equal(dispatcherView.payload.stops.length, 0)
+  const secureLogin = await fetch(base + '/api/auth/login', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-kakwa': '1', 'x-forwarded-proto': 'https' },
+    body: JSON.stringify({ email: 'operator4@kakwa.example', password: 'operator-4-day' }),
+  })
+  assert.match(secureLogin.headers.get('set-cookie') || '', /Secure/)
+  const localLogin = await fetch(base + '/api/auth/login', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-kakwa': '1' },
+    body: JSON.stringify({ email: 'operator4@kakwa.example', password: 'operator-4-day' }),
+  })
+  assert.doesNotMatch(localLogin.headers.get('set-cookie') || '', /Secure/)
+})

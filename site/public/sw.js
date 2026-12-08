@@ -9,7 +9,15 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url)
   if (event.request.method !== 'GET' || url.pathname.startsWith('/api/')) return
-  event.respondWith(fetch(event.request).catch(() => caches.match(event.request)))
+  // A reload on a phone asks for some files as only-if-cached. Fetching those
+  // from here rejects, and an empty cache then answers the page with nothing,
+  // so the operator shell stays blank. Let the browser load the page itself.
+  if (event.request.mode === 'navigate') return
+  if (event.request.cache === 'only-if-cached' && event.request.mode !== 'same-origin') return
+  event.respondWith(fetch(event.request).then((response) => {
+    if (response) return response
+    return new Response('', { status: 504, statusText: 'Offline' })
+  }).catch(() => new Response('', { status: 504, statusText: 'Offline' })))
 })
 
 self.addEventListener('push', (event) => {

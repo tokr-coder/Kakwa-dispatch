@@ -1,6 +1,6 @@
 import { createReadStream, existsSync } from 'node:fs'
 import { createServer } from 'node:http'
-import { extname, join, normalize } from 'node:path'
+import { extname, join, normalize, sep } from 'node:path'
 import {
   clearCookie,
   loginOptions,
@@ -98,7 +98,8 @@ async function handle(db, req, res) {
   const token = readCookie(req, 'kakwa_session')
   const user = sessionUser(db, token)
   const body = req.method === 'GET' || req.method === 'HEAD' ? {} : await readBody(req)
-  const result = await route(db, req.method, url, body, user, token)
+  const secure = requestIsSecure(req)
+  const result = await route(db, req.method, url, body, user, token, secure)
   if (result?.cookie) res.setHeader('set-cookie', result.cookie)
   if (result?.csv) {
     res.writeHead(200, {
@@ -111,25 +112,25 @@ async function handle(db, req, res) {
   send(res, result?.status || 200, result?.body ?? { ok: true })
 }
 
-async function route(db, method, url, body, user, token) {
+async function route(db, method, url, body, user, token, secure = false) {
   const path = url.pathname
   if (method === 'POST' && path === '/api/auth/login') {
     const session = loginPassword(db, body.email, body.password)
-    return { body: { user: session.user }, cookie: sessionCookie(session.token) }
+    return { body: { user: session.user }, cookie: sessionCookie(session.token, secure) }
   }
   if (method === 'POST' && path === '/api/auth/logout') {
     logout(db, token)
-    return { cookie: clearCookie() }
+    return { cookie: clearCookie(secure) }
   }
   if (method === 'POST' && path === '/api/auth/recovery/request') return { body: requestRecovery(db, body.email) }
   if (method === 'POST' && path === '/api/auth/recovery/verify') {
     const session = verifyRecovery(db, body.email, body.code)
-    return { body: { user: session.user }, cookie: sessionCookie(session.token) }
+    return { body: { user: session.user }, cookie: sessionCookie(session.token, secure) }
   }
   if (method === 'POST' && path === '/api/passkey/login/options') return { body: await loginOptions(db) }
   if (method === 'POST' && path === '/api/passkey/login/verify') {
     const session = await loginVerify(db, body)
-    return { body: { user: session.user }, cookie: sessionCookie(session.token) }
+    return { body: { user: session.user }, cookie: sessionCookie(session.token, secure) }
   }
   if (!user) throw new HttpError(401, 'Sign in first.')
   if (method === 'GET' && path === '/api/me') return { body: { user, today: zonedDate() } }
@@ -175,7 +176,17 @@ async function route(db, method, url, body, user, token) {
   }
   if (method === 'GET' && path === '/api/operator') {
     const operatorId = actingOperator(user, url.searchParams.get('operatorId'))
-    return { body: operatorPlan(db, operatorId, url.searchParams.get('date') || zonedDate(), url.searchParams.get('shift')) }
+    const date = workDate(url.searchParams.get('date'))
+    const shift = url.searchParams.get('shift') === 'night' ? 'night' : 'morning'
+    let plan = operatorPlan(db, operatorId, date, shift)
+    // The phone always opens on Morning Shift. If that operator's work is on
+    // Night Shift, Morning is an empty plan and a refresh stays empty.
+    if (user.role === 'operator' && !plan.stops.length) {
+      const other = shift === 'night' ? 'morning' : 'night'
+      const alternate = operatorPlan(db, operatorId, date, other)
+      if (alternate.stops.length) plan = alternate
+    }
+    return { body: plan }
   }
 
   if (user.role !== 'dispatcher' && isDispatcherPath(method, path)) throw new HttpError(403, 'Dispatcher sign-in required.')
@@ -371,10 +382,26 @@ function serveStatic(pathname, res) {
       res.end('Not found')
       return
     }
-    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': cacheControl(fallback) })
     createReadStream(fallback).pipe(res)
     return
   }
-  res.writeHead(200, { 'content-type': TYPES[extname(file)] || 'application/octet-stream' })
+  res.writeHead(200, { 'content-type': TYPES[extname(file)] || 'application/octet-stream', 'cache-control': cacheControl(file) })
   createReadStream(file).pipe(res)
+}
+
+function cacheControl(file) {
+  const name = file.split(sep).pop()
+  if (name === 'index.html' || name === 'sw.js' || name === 'manifest.webmanifest') return 'no-cache'
+  if (file.includes(`${sep}assets${sep}`)) return 'public, max-age=31536000, immutable'
+  return 'no-cache'
+}
+
+function workDate(value) {
+  return /^\d{4}-\d{2}-\d{2}$/.test(value || '') ? value : zonedDate()
+}
+
+function requestIsSecure(req) {
+  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim()
+  return proto === 'https' || Boolean(req.socket?.encrypted)
 }
