@@ -57,6 +57,7 @@ import {
   setNote,
   addTeam,
   moveToTeam,
+  scheduleMove,
   scheduleReturn,
   scheduleSwitch,
   setTeamCrew,
@@ -208,6 +209,8 @@ async function route(db, method, url, body, user, token, secure = false) {
   if (method === 'POST' && stopTeam) return { body: moveToTeam(db, stopTeam[1], body.team) }
   const stopRelease = path.match(/^\/api\/stops\/([^/]+)\/release$/)
   if (method === 'POST' && stopRelease) return { body: await scheduleSwitch(db, stopRelease[1], body) }
+  const stopMoveCrew = path.match(/^\/api\/stops\/([^/]+)\/move-crew$/)
+  if (method === 'POST' && stopMoveCrew) return { body: await scheduleMove(db, stopMoveCrew[1], body) }
   const stopReturn = path.match(/^\/api\/stops\/([^/]+)\/return$/)
   if (method === 'POST' && stopReturn) return { body: scheduleReturn(db, stopReturn[1]) }
   const stopNote = path.match(/^\/api\/stops\/([^/]+)\/note$/)
