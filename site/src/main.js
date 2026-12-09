@@ -1,6 +1,15 @@
 import './style.css'
 import { startAuthentication, startRegistration } from '@simplewebauthn/browser'
 import { chooseMoveNotice } from '../../shared/move-notice.js'
+import {
+  assignOverlapColumns,
+  destinationOrder,
+  hourSpine,
+  scaledWallMinutes,
+} from '../../shared/timeline.js'
+
+const TIMELINE_PX_PER_MIN = 1.25
+const TIMELINE_MAX_COLUMNS = 5
 
 const state = {
   me: null,
@@ -415,8 +424,9 @@ async function pollOperator() {
 
 async function draw() {
   document.body.classList.toggle('signed-in', Boolean(state.me))
-  renderMenu()
   const { path } = pathOf()
+  document.body.classList.toggle('plan-wide', Boolean(state.me) && path.startsWith('/plan/'))
+  renderMenu()
   if (!state.me && path !== '/signin' && path !== '/recover') {
     location.hash = '#/signin'
     return
@@ -680,44 +690,132 @@ function planDuration(workflow, site, buffers) {
   return durationBetween(site?.windowStart, site?.windowEnd) || 120
 }
 
-function previewPlacement(workflow, duration, site) {
-  const stops = (state.plan?.stops || []).filter((stop) => stop.workflow === workflow && (stop.team || 1) === currentTeam(workflow))
-  const last = stops[stops.length - 1]
-  let startMin = last ? minutesOf(last.releaseAt || last.windowEnd) : minutesOf(state.plan?.starts?.[workflow] || '')
+function previewPlacement(workflow, duration, site, operatorIds = []) {
+  const ids = operatorIds.length ? operatorIds : (state.draft?.operatorIds || [])
+  const stops = (state.plan?.stops || []).filter((stop) => stop.workflow === workflow)
+  let startMin = minutesOf(state.plan?.starts?.[workflow] || '')
   if (!Number.isFinite(startMin)) startMin = minutesOf(site?.windowStart || '')
   if (!Number.isFinite(startMin)) startMin = 5 * 60
+  for (const stop of stops) {
+    const crew = stop.crew || []
+    const shared = !ids.length || crew.some((seat) => ids.includes(seat.operatorId))
+    if (!shared) continue
+    const end = minutesOf(stop.releaseAt || stop.windowEnd)
+    if (Number.isFinite(end)) startMin = Math.max(startMin, end)
+  }
   return { start: formatMinutes(startMin), end: formatMinutes(startMin + duration) }
+}
+
+function previousSiteCrew(workflow, plan) {
+  const stops = (plan?.stops || [])
+    .filter((stop) => stop.workflow === workflow)
+    .slice()
+    .sort((a, b) => (b.windowStartMinute ?? minutesOf(b.windowStart)) - (a.windowStartMinute ?? minutesOf(a.windowStart)))
+  const last = stops[0]
+  if (!last) return []
+  return (last.crew || [])
+    .filter((seat) => !seat.joining && !seat.closedAt)
+    .map((seat) => seat.operatorId)
+}
+
+function planTimelineBoard(workflow, plan) {
+  const stops = (plan.stops || []).filter((stop) => stop.workflow === workflow)
+  if (!stops.length) return '<p class="empty">Nothing on this plan yet.</p>'
+  const intervals = stops.map((stop) => ({
+    id: stop.id,
+    start: stop.windowStartMinute ?? minutesOf(stop.windowStart),
+    end: stop.windowEndMinute ?? minutesOf(stop.windowEnd),
+  }))
+  const packed = assignOverlapColumns(intervals, TIMELINE_MAX_COLUMNS)
+  const rangeStart = Math.min(...intervals.map((item) => item.start))
+  const rangeEnd = Math.max(...intervals.map((item) => item.end))
+  const spine = hourSpine(rangeStart, rangeEnd)
+  const height = Math.max(120, (spine.rangeEnd - spine.rangeStart) * TIMELINE_PX_PER_MIN)
+  const moves = (plan.moves || []).filter((move) => move.workflow === workflow)
+  const highlight = state.focusMove || null
+  const columns = Array.from({ length: packed.columnCount }, (_, column) => {
+    const cards = stops
+      .filter((stop) => packed.byId[stop.id] === column)
+      .map((stop) => timelineCard(stop, spine.rangeStart, plan.settings.machineAssignment, highlight))
+      .join('')
+    return `<div class="plan-col" data-col="${column}">${cards}</div>`
+  }).join('')
+  const marks = spine.marks.map((minute) => {
+    const top = (minute - spine.rangeStart) * TIMELINE_PX_PER_MIN
+    return `<div class="plan-hour" style="top:${top}px"><span>${esc(clockLabel(formatMinutes(minute)))}</span></div>`
+  }).join('')
+  const ticks = moves.map((move) => {
+    const top = (move.atMinute - spine.rangeStart) * TIMELINE_PX_PER_MIN
+    const on = highlight && highlight.moveId === move.id
+    return `<button type="button" class="plan-tick ${on ? 'is-on' : ''}" style="top:${top}px" data-act="focus-move" data-move="${esc(move.id)}" data-from="${esc(move.fromStopId)}" data-to="${esc(move.toStopId)}" aria-label="Transfer at ${esc(move.atLabel)}"></button>`
+  }).join('')
+  return `<div class="plan-timeline-scroll">
+      <div class="plan-timeline" style="--timeline-height:${height}px;--timeline-cols:${packed.columnCount}">
+        <div class="plan-spine" aria-hidden="false">${marks}${ticks}</div>
+        <div class="plan-columns">${columns}</div>
+      </div>
+    </div>`
+}
+
+function timelineCard(stop, rangeStart, assigning, highlight) {
+  const start = stop.windowStartMinute ?? minutesOf(stop.windowStart)
+  const end = stop.windowEndMinute ?? minutesOf(stop.windowEnd)
+  const top = (start - rangeStart) * TIMELINE_PX_PER_MIN
+  const height = Math.max(56, (end - start) * TIMELINE_PX_PER_MIN)
+  const locked = Boolean(stop.startedAt)
+  const focus = highlight && (highlight.from === stop.id || highlight.to === stop.id)
+  const kicker = stop.isReturn ? 'Return' : stop.status === 'partial' ? 'Partly done' : stop.status
+  return `<article class="tl-card ${focus ? 'is-focus' : ''}" style="top:${top}px;height:${height}px" data-stop="${esc(stop.id)}">
+      <div class="tl-card-body">
+        <p class="kicker">${esc(kicker)}</p>
+        <h2><a href="#/stop/${stop.id}">${esc(stop.siteName)}</a></h2>
+        <p class="muted">${esc(clockLabel(stop.windowStart))}–${esc(clockLabel(stop.windowEnd))}${stop.releaseAt ? ` · leave ${esc(clockLabel(stop.releaseAt))}` : ''}</p>
+        ${stop.bylawWarning ? `<p class="banner">${esc(stop.bylawWarning)}</p>` : ''}
+        ${assigning ? `<p class="muted">${esc((stop.crew || []).map((seat) => seat.machineCode || 'No machine').filter(Boolean).join(' · '))}</p>` : ''}
+      </div>
+      <div class="tl-crew" role="group" aria-label="Crew">
+        ${(stop.crew || []).map((seat) => timelineCrewChip(stop, seat, locked)).join('')}
+      </div>
+    </article>`
+}
+
+function timelineCrewChip(stop, seat, locked) {
+  const leaving = Boolean(seat.leaving && seat.releaseAt)
+  const joining = Boolean(seat.joining)
+  const label = leaving
+    ? `${seat.operatorLabel} →`
+    : joining
+      ? `→ ${seat.operatorLabel}`
+      : seat.operatorLabel
+  const kind = leaving ? 'is-leave' : joining ? 'is-join' : ''
+  if (locked) return `<span class="tl-chip ${kind}">${esc(label)}</span>`
+  return `<button type="button" class="tl-chip ${kind}" data-act="open-operator-move" data-stop="${esc(stop.id)}" data-operator="${esc(seat.operatorId)}" data-name="${esc(seat.operatorLabel)}" data-at="${esc(seat.releaseAt || stop.windowEnd || '')}" data-to="${esc(seat.moveToStopId || '')}" data-move="${esc(seat.moveId || '')}">${esc(label)}</button>`
 }
 
 async function planView(workflow) {
   await ensureCatalog()
   const plan = await loadPlan()
   const info = plan.workflows.find((item) => item.id === workflow)
-  const teams = plan.teams?.[workflow] || [1]
-  if (!teams.includes(currentTeam(workflow))) state.teamByWorkflow[workflow] = teams[0]
-  const team = currentTeam(workflow)
-  const stops = plan.stops.filter((stop) => stop.workflow === workflow && (stop.team || 1) === team)
+  const stops = plan.stops.filter((stop) => stop.workflow === workflow)
   const begun = (plan.stops || []).some((stop) => stop.workflow === workflow && stop.startedAt)
   return screen({
     kicker: info.label,
     title: planName(),
-    lede: workflow === 'hauling' ? 'Snow is hauled away from the site. Travel and load time the stop.' : workflow === 'sanding' ? 'The sander can cover more than one site at a time.' : 'Each team runs at the same time. A site starts when the one before it leaves.',
+    lede: workflow === 'hauling'
+      ? 'Snow is hauled away from the site. Travel and load time the stop.'
+      : workflow === 'sanding'
+        ? 'The sander can cover more than one site at a time.'
+        : 'One timeline for the plan. Overlapping sites open columns beside the hour spine.',
     back: '#/home',
     body: `${whenControl()}
       ${planTools(workflow, plan)}
-      ${teamBar(workflow, plan)}
-      <div class="plan-viewport">
-        <div class="plan-pane ${state.teamSlide}">
-          <label class="field"><span>Starts at</span><input type="time" data-act="plan-start" data-workflow="${esc(workflow)}" value="${esc(plan.starts?.[workflow] || '')}" ${begun ? 'disabled' : ''}></label>
-          ${chooseCrew(workflow, plan)}
-          ${stops.length ? `<ol class="steps">${stops.map((stop, index) => card(stop, index, stops, plan.settings.machineAssignment, teams)).join('')}</ol>` : '<p class="empty">Nothing on this team yet.</p>'}
-          ${(plan.teamCrew?.[workflow]?.[String(team)] || []).length ? `<a class="primary" href="#/wizard/${workflow}/site">Add</a>` : '<button type="button" class="primary" disabled>Add</button>'}
-          <button type="button" class="back wide" data-go="#/home">Done</button>
-        </div>
+      <div class="plan-board">
+        <label class="field"><span>Starts at</span><input type="time" data-act="plan-start" data-workflow="${esc(workflow)}" value="${esc(plan.starts?.[workflow] || '')}" ${begun ? 'disabled' : ''}></label>
+        ${planTimelineBoard(workflow, plan)}
+        <a class="primary" href="#/wizard/${workflow}/site">Add</a>
+        <button type="button" class="back wide" data-go="#/home">Done</button>
       </div>
-      ${crewDialog(workflow, plan)}
-      ${switchDialog(plan, workflow)}
-      ${teamDialog(teams)}`,
+      ${moveDialog(plan, workflow)}`,
   })
 }
 
@@ -757,21 +855,21 @@ function crewDialog(workflow, plan) {
     </dialog>`
 }
 
-function switchDialog(plan, workflow) {
-  const teams = plan.teams?.[workflow] || [1]
-  return `<dialog class="copy-dialog switch-dialog">
-      <form class="stack" data-form="schedule-switch">
-        <p class="kicker">Switch Job</p>
-        <p class="switch-who">Pick the time they join the other team.</p>
-        <label class="field"><span>Switch at</span><input name="at" type="time" required></label>
-        ${teams.length < 2 ? '<p class="muted">Add another team before switching jobs.</p>' : `<label class="field"><span>Join team</span>
-          <select name="toTeam" required>
-            ${teams.map((team) => `<option value="${team}">Team ${team}</option>`).join('')}
+function moveDialog(plan, workflow) {
+  const stops = (plan.stops || []).filter((stop) => stop.workflow === workflow)
+  return `<dialog class="copy-dialog move-dialog">
+      <form class="stack" data-form="schedule-move">
+        <p class="kicker">Move to site</p>
+        <p class="switch-who">Pick when they leave and which site they join.</p>
+        <label class="field"><span>Leave at</span><input name="at" type="time" required></label>
+        <label class="field"><span>Join site</span>
+          <select name="toStopId" required>
+            ${stops.map((stop) => `<option value="${esc(stop.id)}">${esc(stop.siteName)} · ${esc(clockLabel(stop.windowStart))}</option>`).join('')}
           </select>
-        </label>`}
-        <button class="primary" type="submit" ${teams.length < 2 ? 'disabled' : ''}>Schedule the switch</button>
-        <button class="back" type="button" data-act="cancel-switch" hidden>Cancel the switch</button>
-        <button class="back" type="button" data-act="close-switch">Close</button>
+        </label>
+        <button class="primary" type="submit">Schedule the move</button>
+        <button class="back" type="button" data-act="cancel-move" hidden>Cancel the move</button>
+        <button class="back" type="button" data-act="close-move">Close</button>
       </form>
     </dialog>`
 }
@@ -794,10 +892,17 @@ function teamButton(stop, teams) {
 }
 
 function crewList(crew, assigning, stop, canSwitch) {
-  return `<ul class="crew">${crew.map((seat) => `<li>
-    <div class="crew-line"><strong>${esc(seat.operatorLabel)}</strong>${canSwitch && stop && !seat.hideSwitch ? `<button type="button" class="crew-switch" data-act="open-operator-switch" data-stop="${esc(stop.id)}" data-operator="${esc(seat.operatorId)}" data-name="${esc(seat.operatorLabel)}" data-team="${stop.team || 1}" data-at="${esc(seat.releaseAt || stop.windowEnd || '')}" data-to="${esc(seat.switchTo || '')}" data-switch="${esc(seat.switchId || '')}">${seat.releaseLabel ? `Switch Job at ${esc(seat.releaseLabel)}` : 'Switch Job'}</button>` : ''}</div>
+  return `<ul class="crew">${crew.map((seat) => {
+    const chip = seat.leaving && seat.releaseAt
+      ? `${seat.operatorLabel} →`
+      : seat.joining
+        ? `→ ${seat.operatorLabel}`
+        : seat.operatorLabel
+    return `<li>
+    <div class="crew-line"><strong class="${seat.leaving ? 'is-leave' : seat.joining ? 'is-join' : ''}">${esc(chip)}</strong>${canSwitch && stop && !seat.hideSwitch ? `<button type="button" class="crew-switch" data-act="open-operator-move" data-stop="${esc(stop.id)}" data-operator="${esc(seat.operatorId)}" data-name="${esc(seat.operatorLabel)}" data-at="${esc(seat.releaseAt || stop.windowEnd || '')}" data-to="${esc(seat.moveToStopId || '')}" data-move="${esc(seat.moveId || '')}">${seat.releaseLabel ? `Move at ${esc(seat.releaseLabel)}` : 'Move'}</button>` : ''}</div>
     ${assigning ? `<span>${esc(seat.machineCode || 'No machine')}</span>` : ''}
-  </li>`).join('')}</ul>`
+  </li>`
+  }).join('')}</ul>`
 }
 
 function returnControl(stop) {
@@ -806,7 +911,7 @@ function returnControl(stop) {
   return `<button type="button" class="tap" data-act="schedule-return" data-id="${esc(stop.id)}" data-workflow="${esc(stop.workflow)}"><span class="tap-title">Put it back later</span><span class="muted">Same site, marked as a return.</span></button>`
 }
 
-function card(stop, index, stops, assigning, teams) {
+function card(stop, index, stops, assigning) {
   const title = stop.siteName
   const locked = Boolean(stop.startedAt)
   const prevLocked = index > 0 && Boolean(stops[index - 1].startedAt)
@@ -825,7 +930,6 @@ function card(stop, index, stops, assigning, teams) {
     <div class="card-moves"><div class="arrows">
       <button type="button" aria-label="Move up" data-act="move-stop" data-id="${stop.id}" data-direction="-1" ${locked || prevLocked || index === 0 ? 'disabled' : ''}>↑</button>
       <button type="button" aria-label="Move down" data-act="move-stop" data-id="${stop.id}" data-direction="1" ${locked || nextLocked || index === stops.length - 1 ? 'disabled' : ''}>↓</button>
-      ${locked ? '' : teamButton(stop, teams)}
     </div></div>
   </li>`
 }
@@ -875,11 +979,14 @@ async function planningStop(stop, plan) {
     for (const seat of stop.crew) state.form[`machine:${seat.operatorId}`] = seat.machineId || ''
   }
   const form = state.form
-  const siblings = plan.stops.filter((item) => item.workflow === stop.workflow && (item.team || 1) === (stop.team || 1))
+  const siblings = plan.stops.filter((item) => item.workflow === stop.workflow)
+    .slice()
+    .sort((a, b) => (a.windowStartMinute ?? minutesOf(a.windowStart)) - (b.windowStartMinute ?? minutesOf(b.windowStart)))
   const index = siblings.findIndex((item) => item.id === stop.id)
-  const teams = plan.teams?.[stop.workflow] || [1]
   const prevLocked = index > 0 && siblings[index - 1].startedAt
   const nextLocked = index >= 0 && index < siblings.length - 1 && siblings[index + 1].startedAt
+  const wall = durationBetween(stop.windowStart, form.planEnd || stop.windowEnd)
+  const crewCount = Math.max(1, (stop.crew || []).filter((seat) => !seat.joining).length || 1)
   return screen({
     kicker: 'Planning',
     title: stop.siteName,
@@ -894,7 +1001,8 @@ async function planningStop(stop, plan) {
         <p>Start ${esc(clockLabel(stop.windowStart))}</p>
         <input type="hidden" name="planStart" data-plan="start" value="${esc(form.planStart || stop.windowStart)}">
         <label class="field"><span>End</span><input name="planEnd" type="time" data-plan="end" required value="${esc(form.planEnd || stop.windowEnd)}"></label>
-        <label class="field"><span>Duration (minutes)</span><input name="planMinutes" type="number" min="1" step="1" data-plan="duration" required value="${esc(form.planMinutes || durationBetween(stop.windowStart, form.planEnd || stop.windowEnd))}"></label>
+        <label class="field"><span>Duration on timeline (minutes)</span><input name="planMinutes" type="number" min="1" step="1" data-plan="duration" required value="${esc(form.planMinutes || wall)}"></label>
+        <p class="muted">${crewCount} operator${crewCount === 1 ? '' : 's'} · one-operator base ${esc(stop.baseMinutes || scaledWallMinutes(wall, 1) * crewCount)} min</p>
         ${returnControl(stop)}
         ${stop.workflow === 'hauling' ? `<label class="field"><span>Load buffer, minutes</span><input name="loadMinutes" type="number" min="0" required value="${esc(form.loadMinutes)}"></label>
           <label class="field"><span>Travel, minutes</span><input name="travelMinutes" type="number" min="0" required value="${esc(form.travelMinutes)}"></label>
@@ -902,9 +1010,9 @@ async function planningStop(stop, plan) {
         <div class="card-moves"><div class="arrows">
           <button type="button" aria-label="Move up" data-act="move-stop" data-id="${stop.id}" data-direction="-1" ${index <= 0 || prevLocked ? 'disabled' : ''}>↑</button>
           <button type="button" aria-label="Move down" data-act="move-stop" data-id="${stop.id}" data-direction="1" ${index === siblings.length - 1 || nextLocked ? 'disabled' : ''}>↓</button>
-          ${teamButton(stop, teams)}
         </div></div>
-        ${teamDialog(teams)}
+        ${crewList(stop.crew, plan.settings.machineAssignment, stop, !stop.startedAt)}
+        ${moveDialog(plan, stop.workflow)}
         <label class="field"><span>Crew note</span><textarea name="note">${esc(form.note)}</textarea></label>
         <p class="kicker">Site</p>
         ${siteDetailFields(form, catalog.settings.units, { start: 'usualStart', end: 'usualEnd' })}
@@ -950,9 +1058,18 @@ function offers(site, workflow) {
 
 async function wizardView(workflow, step) {
   await ensureCatalog()
-  await loadPlan()
+  const plan = await loadPlan()
   if (!state.draft || state.draft.workflow !== workflow) {
-    state.draft = { workflow, operatorIds: [], machines: {}, travelMinutes: 20, loadMinutes: 15, unloadMinutes: 20, releaseAt: '', machineCursor: 0 }
+    state.draft = {
+      workflow,
+      operatorIds: previousSiteCrew(workflow, plan),
+      machines: {},
+      travelMinutes: 20,
+      loadMinutes: 15,
+      unloadMinutes: 20,
+      releaseAt: '',
+      machineCursor: 0,
+    }
   }
   if (!state.catalog.settings.machineAssignment && step === 'machine') {
     go(`#/wizard/${workflow}/confirm`)
@@ -962,18 +1079,7 @@ async function wizardView(workflow, step) {
     go('#/wizard/hauling/site')
     return ''
   }
-  if ((step === 'operators' || step === 'machine') && teamCrew(workflow).length) {
-    state.draft.operatorIds = []
-    go(`#/wizard/${workflow}/confirm`)
-    return ''
-  }
-  if (step === 'site') {
-    if (!teamCrew(workflow).length) {
-      go(`#/plan/${workflow}`)
-      return ''
-    }
-    return pickSite(workflow, step)
-  }
+  if (step === 'site') return pickSite(workflow, step)
   if (step === 'window') return windowStep()
   if (step === 'times') return haulTimes()
   if (step === 'operators') return operatorStep(workflow)
@@ -1016,7 +1122,7 @@ function windowStep() {
       <label class="field"><span>Start</span><input name="windowStart" type="time" required value="${esc(state.draft.windowStart || site?.windowStart || '05:00')}"></label>
       <label class="field"><span>End</span><input name="windowEnd" type="time" required value="${esc(state.draft.windowEnd || site?.windowEnd || '07:00')}"></label>
       ${state.draft.workflow === 'pushing' ? `<label class="field"><span>Leave for the next site at</span><input name="releaseAt" type="time" value="${esc(state.draft.releaseAt || '')}"></label><p class="muted">Optional. The crew can leave before the site is finished.</p>` : ''}
-      <button class="primary" type="submit">${teamCrew(state.draft.workflow).length ? 'Continue' : 'Choose operators'}</button>
+      <button class="primary" type="submit">Choose operators</button>
     </form>`,
   })
 }
@@ -1025,7 +1131,9 @@ function haulTimes() {
   const draft = state.draft
   const site = siteById(draft.siteId)
   const duration = planDuration('hauling', site, draft)
-  const placed = previewPlacement('hauling', Number.isFinite(duration) ? duration : 0, site)
+  const count = Math.max(1, draft.operatorIds?.length || 1)
+  const wall = scaledWallMinutes(Number.isFinite(duration) ? duration : 0, count)
+  const placed = previewPlacement('hauling', wall, site)
   return screen({
     kicker: 'Haul',
     title: 'Times and buffers',
@@ -1036,31 +1144,38 @@ function haulTimes() {
       <label class="field"><span>Load buffer, minutes</span><input name="loadMinutes" type="number" min="0" required data-haul="1" value="${esc(draft.loadMinutes)}"></label>
       <label class="field"><span>Travel, minutes</span><input name="travelMinutes" type="number" min="0" required data-haul="1" value="${esc(draft.travelMinutes)}"></label>
       <label class="field"><span>Unload buffer, minutes</span><input name="unloadMinutes" type="number" min="0" required data-haul="1" value="${esc(draft.unloadMinutes)}"></label>
-      <button class="primary" type="submit">${teamCrew('hauling').length ? 'Continue' : 'Choose operators'}</button>
+      <button class="primary" type="submit">Choose operators</button>
     </form>`,
   })
 }
 
 async function operatorStep(workflow) {
   const draft = state.draft
+  const site = siteById(draft.siteId)
+  const base = planDuration(workflow, site, draft)
+  const wall = scaledWallMinutes(base, Math.max(1, draft.operatorIds.length || 1))
+  if (!draft.windowStart || !draft.windowEnd) {
+    const placed = previewPlacement(workflow, wall, site)
+    draft.windowStart = placed.start
+    draft.windowEnd = placed.end
+  }
   const result = await api(shiftQuery(`/api/choices?date=${state.date}&workflow=${workflow}&start=${draft.windowStart}&end=${draft.windowEnd}&release=${draft.releaseAt || ''}`))
   if (result.status !== 200) return screen({ title: 'Operators', back: `#/plan/${workflow}`, body: `<p class="banner">${esc(result.payload.error)}</p>` })
   state.choices = result.payload
   const taken = new Set(result.payload.operators.filter((person) => person.state === 'taken').map((person) => person.id))
-  state.draft.operatorIds = state.draft.operatorIds.filter((id) => !taken.has(id) && !startingTeam(workflow, id))
+  state.draft.operatorIds = state.draft.operatorIds.filter((id) => !taken.has(id))
   return screen({
     kicker: 'Operators',
-    title: 'Who starts on this team?',
-    lede: 'Someone who already starts on another team stays there. Switch Job moves them later.',
-    back: `#/wizard/${workflow}/${workflow === 'hauling' ? 'times' : 'window'}`,
+    title: 'Who works this site?',
+    lede: 'Defaults to the previous site’s operators. Timeline height scales with crew size.',
+    back: `#/wizard/${workflow}/site`,
     body: `${pairingText(draft.operatorIds) ? `<p class="banner">${esc(pairingText(draft.operatorIds))}</p>` : ''}
+      <p class="muted">${esc(site?.name || 'Site')} · about ${wall} min on the timeline with ${Math.max(1, draft.operatorIds.length || 1)} operator${(draft.operatorIds.length || 1) === 1 ? '' : 's'}.</p>
       <div class="stack">${result.payload.operators.map((person) => {
-        const elsewhere = startingTeam(workflow, person.id)
-        const onPlan = !elsewhere && person.onPlan
-        return `<button type="button" class="tap ${draft.operatorIds.includes(person.id) ? 'is-on' : ''}" data-act="toggle-operator" data-id="${person.id}" data-name="${esc(person.label)}" ${elsewhere ? `data-taken="1" data-team="${esc(elsewhere)}"` : onPlan ? `data-taken="1" data-plan="${esc(person.where)}"` : ''} ${person.state === 'taken' ? 'disabled' : ''}>
+        const onPlan = person.onPlan
+        return `<button type="button" class="tap ${draft.operatorIds.includes(person.id) ? 'is-on' : ''}" data-act="toggle-operator" data-id="${person.id}" data-name="${esc(person.label)}" ${onPlan ? `data-taken="1" data-plan="${esc(person.where)}"` : ''} ${person.state === 'taken' ? 'disabled' : ''}>
         <span class="tap-title">${esc(person.label)}</span>
         <span class="muted">${esc(person.experience)}</span>
-        ${elsewhere ? `<span class="muted">${esc(startingCrewMessage(person.label, elsewhere))}</span>` : ''}
         ${person.suggested ? '<span class="muted">Usual crew</span>' : ''}
         ${onPlan ? `<span class="muted">already on ${esc(person.where)}</span>` : ''}
         ${person.state === 'taken' && !onPlan ? `<span class="muted">On ${esc(person.where)} in this window</span>` : ''}
@@ -1102,14 +1217,7 @@ function machineStep(workflow) {
   })
 }
 
-function confirmCrew(workflow) {
-  const crew = teamCrew(workflow)
-  if (crew.length) {
-    return crew.map((seat) => {
-      const machine = state.catalog.machines.find((item) => item.id === seat.machineId)
-      return `${seat.operatorLabel}${machine ? ` · ${machine.code}` : ''}`
-    }).join(', ')
-  }
+function confirmCrew() {
   return state.draft.operatorIds.map((id) => {
     const person = state.catalog.operators.find((item) => item.id === id)
     const machine = state.catalog.machines.find((item) => item.id === state.draft.machines[id])
@@ -1118,21 +1226,25 @@ function confirmCrew(workflow) {
 }
 
 function confirmBack(workflow) {
-  if (teamCrew(workflow).length) return workflow === 'hauling' ? '#/wizard/hauling/times' : `#/wizard/${workflow}/site`
   return `#/wizard/${workflow}/${state.catalog.settings.machineAssignment ? 'machine' : 'operators'}`
 }
 
 function confirmStep(workflow) {
   const draft = state.draft
   const site = siteById(draft.siteId)
-  const ids = teamCrew(workflow).length ? teamCrew(workflow).map((seat) => seat.operatorId) : draft.operatorIds
-  const people = confirmCrew(workflow)
+  const ids = draft.operatorIds
+  const base = planDuration(workflow, site, draft)
+  const wall = scaledWallMinutes(base, Math.max(1, ids.length || 1))
+  const placed = previewPlacement(workflow, wall, site)
+  draft.windowStart = placed.start
+  draft.windowEnd = placed.end
+  const people = confirmCrew()
   return screen({
     kicker: 'Confirm',
     title: site?.name || 'Confirm',
-    lede: `${clockLabel(draft.windowStart)}–${clockLabel(draft.windowEnd)}`,
+    lede: `${clockLabel(draft.windowStart)}–${clockLabel(draft.windowEnd)} · ${wall} min on the timeline`,
     back: confirmBack(workflow),
-    body: `<div class="card"><p>${esc(people || 'Choose a crew for this team.')}</p>${draft.releaseAt ? `<p>Leave at ${esc(draft.releaseAt)}</p>` : ''}${pairingText(ids) ? `<p class="banner">${esc(pairingText(ids))}</p>` : ''}</div>
+    body: `<div class="card"><p>${esc(people || 'Choose operators for this site.')}</p>${draft.releaseAt ? `<p>Leave at ${esc(draft.releaseAt)}</p>` : ''}${pairingText(ids) ? `<p class="banner">${esc(pairingText(ids))}</p>` : ''}</div>
       <button class="primary" type="button" data-act="save-stop">Add to the plan</button>`,
   })
 }
@@ -2019,50 +2131,87 @@ const actions = {
   'close-team'() {
     document.querySelector('.team-dialog')?.close()
   },
-  'open-operator-switch'(button) {
-    state.switchSeat = { stopId: button.dataset.stop, operatorId: button.dataset.operator, switchId: button.dataset.switch || '' }
-    const dialog = document.querySelector('.switch-dialog')
+  'open-operator-move'(button) {
+    state.switchSeat = { stopId: button.dataset.stop, operatorId: button.dataset.operator, moveId: button.dataset.move || '' }
+    const dialog = document.querySelector('.move-dialog')
     if (!dialog) return
     const who = dialog.querySelector('.switch-who')
-    if (who) who.textContent = `${button.dataset.name} leaves at the switch time. It starts as the end of this site.`
+    if (who) who.textContent = `${button.dataset.name} leaves this site and joins another.`
     const input = dialog.querySelector('[name="at"]')
     if (input) input.value = button.dataset.at || ''
-    const select = dialog.querySelector('[name="toTeam"]')
+    const select = dialog.querySelector('[name="toStopId"]')
     if (select) {
-      const current = button.dataset.team
-      for (const option of select.options) option.hidden = option.value === current
+      const from = (state.plan?.stops || []).find((stop) => stop.id === button.dataset.stop)
+      const ordered = from ? destinationOrder({
+        id: from.id,
+        window_start: from.windowStartMinute ?? minutesOf(from.windowStart),
+        window_end: from.windowEndMinute ?? minutesOf(from.windowEnd),
+      }, (state.plan?.stops || [])
+        .filter((stop) => stop.workflow === from.workflow && stop.id !== from.id)
+        .map((stop) => ({
+          id: stop.id,
+          window_start: stop.windowStartMinute ?? minutesOf(stop.windowStart),
+          window_end: stop.windowEndMinute ?? minutesOf(stop.windowEnd),
+          siteName: stop.siteName,
+          windowStart: stop.windowStart,
+        }))) : []
+      const labels = new Map((state.plan?.stops || []).map((stop) => [stop.id, `${stop.siteName} · ${clockLabel(stop.windowStart)}`]))
+      select.innerHTML = ordered.map((stop) => `<option value="${esc(stop.id)}">${esc(labels.get(stop.id) || stop.id)}</option>`).join('')
+      for (const option of select.options) option.hidden = option.value === button.dataset.stop
       const chosen = [...select.options].find((option) => option.value === button.dataset.to && !option.hidden)
       const next = chosen || [...select.options].find((option) => !option.hidden)
       if (next) select.value = next.value
     }
-    const cancel = dialog.querySelector('[data-act="cancel-switch"]')
-    if (cancel) cancel.hidden = !button.dataset.switch
+    const cancel = dialog.querySelector('[data-act="cancel-move"]')
+    if (cancel) cancel.hidden = !button.dataset.move
     dialog.showModal()
   },
-  'close-switch'() {
-    document.querySelector('.switch-dialog')?.close()
+  'close-move'() {
+    document.querySelector('.move-dialog')?.close()
   },
-  async 'cancel-switch'() {
+  async 'cancel-move'() {
     const seat = state.switchSeat
-    if (!seat) return
-    const result = await api(`/api/stops/${seat.stopId}/release`, { method: 'POST', body: { operatorId: seat.operatorId, cancel: true } })
-    if (result.status !== 200) return fail(result.payload.error)
-    document.querySelector('.switch-dialog')?.close()
-    state.plan = result.payload
-    state.switchSeat = null
-    draw()
-  },
-  async 'schedule-switch'(data) {
-    const seat = state.switchSeat
-    if (!seat) return
-    const result = await api(`/api/stops/${seat.stopId}/release`, { method: 'POST', body: {
-      operatorId: seat.operatorId, at: data.at, toTeam: Number(data.toTeam),
+    if (!seat?.moveId) return
+    const result = await api(`/api/stops/${seat.stopId}/move-crew`, { method: 'POST', body: {
+      operatorId: seat.operatorId, cancel: true,
     } })
     if (result.status !== 200) return fail(result.payload.error)
-    document.querySelector('.switch-dialog')?.close()
+    document.querySelector('.move-dialog')?.close()
     state.plan = result.payload
     state.switchSeat = null
     draw()
+  },
+  async 'schedule-move'(data) {
+    const seat = state.switchSeat
+    if (!seat) return
+    const result = await api(`/api/stops/${seat.stopId}/move-crew`, { method: 'POST', body: {
+      operatorId: seat.operatorId, at: data.at, toStopId: data.toStopId,
+    } })
+    if (result.status !== 200) return fail(result.payload.error)
+    document.querySelector('.move-dialog')?.close()
+    state.plan = result.payload
+    state.switchSeat = null
+    draw()
+  },
+  'focus-move'(button) {
+    state.focusMove = {
+      moveId: button.dataset.move,
+      from: button.dataset.from,
+      to: button.dataset.to,
+    }
+    draw()
+  },
+  'open-operator-switch'(button) {
+    return actions['open-operator-move'](button)
+  },
+  'close-switch'() {
+    document.querySelector('.move-dialog')?.close()
+  },
+  async 'cancel-switch'() {
+    return actions['cancel-move']()
+  },
+  async 'schedule-switch'(data) {
+    return actions['schedule-move'](data)
   },
   'open-clear-plans'() {
     document.querySelector('.clear-plans-dialog')?.showModal()
@@ -2129,66 +2278,61 @@ const actions = {
   },
   async 'add-listed-site'(button) {
     if (button.disabled) return
-    button.disabled = true
     const workflow = state.draft?.workflow
     const site = siteById(button.dataset.id)
-    const body = {
-      date: state.date,
-      shift: state.shift,
-      workflow,
-      siteId: button.dataset.id,
-      team: currentTeam(workflow),
-    }
+    if (!state.draft) state.draft = { workflow, operatorIds: [], machines: {}, travelMinutes: 20, loadMinutes: 15, unloadMinutes: 20, releaseAt: '', machineCursor: 0 }
+    state.draft.siteId = button.dataset.id
+    state.draft.fromSiteId = ''
+    state.draft.releaseAt = ''
+    state.draft.operatorIds = previousSiteCrew(workflow, state.plan)
+    state.draft.machines = {}
+    state.draft.machineCursor = 0
     if (workflow === 'hauling') {
-      body.travelMinutes = state.draft.travelMinutes
-      body.loadMinutes = state.draft.loadMinutes
-      body.unloadMinutes = state.draft.unloadMinutes
+      go('#/wizard/hauling/times')
+      return
     }
-    const result = await api('/api/stops', { method: 'POST', body })
-    if (result.status !== 200) return fail(result.payload.error)
-    const top = document.scrollingElement?.scrollTop || 0
-    state.plan = null
-    state.notice = result.payload.warning || `${site?.name || 'That site'} is on the plan.`
-    await draw()
-    if (document.scrollingElement) document.scrollingElement.scrollTop = top
+    const base = planDuration(workflow, site)
+    const wall = scaledWallMinutes(base, Math.max(1, state.draft.operatorIds.length || 1))
+    const placed = previewPlacement(workflow, wall, site, state.draft.operatorIds)
+    state.draft.windowStart = placed.start
+    state.draft.windowEnd = placed.end
+    go(`#/wizard/${workflow}/operators`)
   },
   'pick-site'(button) {
     state.draft.siteId = button.dataset.id
     state.draft.fromSiteId = ''
     const site = siteById(button.dataset.id)
+    if (!state.draft.operatorIds?.length) state.draft.operatorIds = previousSiteCrew(state.draft.workflow, state.plan)
     if (state.draft.workflow === 'hauling') {
       go('#/wizard/hauling/times')
       return
     }
-    const duration = planDuration(state.draft.workflow, site)
-    const placed = previewPlacement(state.draft.workflow, duration, site)
+    const base = planDuration(state.draft.workflow, site)
+    const wall = scaledWallMinutes(base, Math.max(1, state.draft.operatorIds.length || 1))
+    const placed = previewPlacement(state.draft.workflow, wall, site, state.draft.operatorIds)
     state.draft.windowStart = placed.start
     state.draft.windowEnd = placed.end
     state.draft.releaseAt = ''
-    go(`#/wizard/${state.draft.workflow}/${teamCrew(state.draft.workflow).length ? 'confirm' : 'operators'}`)
+    go(`#/wizard/${state.draft.workflow}/operators`)
   },
   window(data) {
-    const changed = data.windowStart !== state.draft.windowStart || data.windowEnd !== state.draft.windowEnd || (data.releaseAt || '') !== (state.draft.releaseAt || '')
     Object.assign(state.draft, data)
-    if (changed) {
-      state.draft.operatorIds = []
-      state.draft.machines = {}
-      state.draft.machineCursor = 0
-    }
-    go(`#/wizard/${state.draft.workflow}/${teamCrew(state.draft.workflow).length ? 'confirm' : 'operators'}`)
+    go(`#/wizard/${state.draft.workflow}/operators`)
   },
   'haul-times'(data) {
     state.draft.loadMinutes = data.loadMinutes
     state.draft.travelMinutes = data.travelMinutes
     state.draft.unloadMinutes = data.unloadMinutes
+    if (!state.draft.operatorIds?.length) state.draft.operatorIds = previousSiteCrew('hauling', state.plan)
     const site = siteById(state.draft.siteId)
     const duration = planDuration('hauling', site, data)
-    const placed = previewPlacement('hauling', duration, site)
+    const wall = scaledWallMinutes(duration, Math.max(1, state.draft.operatorIds.length || 1))
+    const placed = previewPlacement('hauling', wall, site, state.draft.operatorIds)
     if (placed) {
       state.draft.windowStart = placed.start
       state.draft.windowEnd = placed.end
     }
-    go(`#/wizard/hauling/${teamCrew('hauling').length ? 'confirm' : 'operators'}`)
+    go('#/wizard/hauling/operators')
   },
   async 'plan-start'(input) {
     const result = await api('/api/plan/start', { method: 'POST', body: { date: state.date, shift: state.shift, workflow: input.dataset.workflow, start: input.value } })
@@ -2216,10 +2360,15 @@ const actions = {
   },
   'toggle-operator'(button) {
     if (button.dataset.plan) return fail(`${button.dataset.name} is already on ${button.dataset.plan}.`)
-    if (button.dataset.taken) return fail(startingCrewMessage(button.dataset.name, button.dataset.team))
     const id = button.dataset.id
     const list = state.draft.operatorIds
     state.draft.operatorIds = list.includes(id) ? list.filter((item) => item !== id) : [...list, id]
+    const site = siteById(state.draft.siteId)
+    const base = planDuration(state.draft.workflow, site, state.draft)
+    const wall = scaledWallMinutes(base, Math.max(1, state.draft.operatorIds.length || 1))
+    const placed = previewPlacement(state.draft.workflow, wall, site, state.draft.operatorIds)
+    state.draft.windowStart = placed.start
+    state.draft.windowEnd = placed.end
     draw()
   },
   'operators-next'() {
@@ -2242,11 +2391,11 @@ const actions = {
   },
   async 'save-stop'() {
     const draft = state.draft
-    const result = await api('/api/stops', { method: 'POST', body: { ...draft, date: state.date, shift: state.shift, team: currentTeam(draft.workflow) } })
+    const result = await api('/api/stops', { method: 'POST', body: { ...draft, date: state.date, shift: state.shift, team: 1 } })
     if (result.status !== 200) return fail(result.payload.error)
-    state.draft = null
+    state.draft = { workflow: draft.workflow, operatorIds: [...draft.operatorIds], machines: {}, travelMinutes: draft.travelMinutes, loadMinutes: draft.loadMinutes, unloadMinutes: draft.unloadMinutes, releaseAt: '', machineCursor: 0 }
     state.plan = null
-    go(`#/plan/${draft.workflow}`, result.payload.warning || 'Added to the plan.')
+    go(`#/wizard/${draft.workflow}/site`, result.payload.warning || 'Added to the plan.')
   },
   async 'decide-shift'(button) {
     const input = document.querySelector('form [name="snow"]')
