@@ -23,6 +23,8 @@ const state = {
   holdNotice: false,
   commentFor: '',
   siteComment: '',
+  weatherPrompt: '',
+  weatherPromptName: '',
   overdue: null,
   dismissedNotices: [],
   boundaries: [],
@@ -132,18 +134,20 @@ function siteById(id) {
 
 function planStamp(plan) {
   const day = plan?.day || {}
+  const step = plan?.shiftStep || {}
   const stops = (plan?.stops || []).map((stop) => [
     stop.id,
     stop.windowStart,
     stop.windowEnd,
     stop.releaseAt,
     stop.expectedStart,
-    stop.startedAt,
-    stop.endedAt,
+    stop.clockedIn ? '1' : '0',
+    stop.startedLabel || '',
+    stop.endedLabel || '',
     stop.status,
     (stop.crew || []).map((seat) => `${seat.operatorId}:${seat.machineId}:${seat.closedAt || ''}`).join(','),
   ].join('|')).join(';')
-  return `${day.triggerResult || ''}|${day.stoppedAt || ''}|${stops}`
+  return `${day.triggerResult || ''}|${day.stoppedAt || ''}|${day.weatherTemp ?? ''}|${day.weatherNote || ''}|${step.step || ''}|${stops}`
 }
 
 function armToast() {
@@ -289,7 +293,7 @@ function operatorEditing() {
 function entryForm() {
   const root = document.querySelector('#screen')
   if (!root) return null
-  return root.querySelector('form[data-form="end-reading"], form[data-form="start-reading"], form[data-form="swap"]')
+  return root.querySelector('form[data-form="end-reading"], form[data-form="start-reading"], form[data-form="open-shift"], form[data-form="site-weather"], form[data-form="swap"]')
 }
 
 function operatorEntryOpen() {
@@ -1513,7 +1517,16 @@ function companyLines(stop) {
   const here = others.filter((item) => !item.closedAt).map((item) => item.operatorLabel)
   const who = left.length === 1 ? left[0] : left.length ? `${left.slice(0, -1).join(', ')} and ${left.at(-1)}` : ''
   const gone = who ? `<p>${esc(who)} ${left.length === 1 ? 'has' : 'have'} left.</p>` : ''
+  if (!here.length && !left.length) return '<p><span class="muted">With you</span> Just you</p>'
   return `<p><span class="muted">With you</span> ${esc(here.length ? here.join(', ') : 'Just you')}</p>${gone}`
+}
+
+function weatherFields(plan, step, required) {
+  const temp = step?.weatherTemp ?? plan.day?.weatherTemp
+  const note = step?.weatherNote ?? plan.day?.weatherNote ?? ''
+  const mark = required ? 'required' : ''
+  return `<label class="field"><span>Temperature</span><input name="temperature" type="number" step="0.1" ${mark} value="${esc(temp == null ? '' : temp)}"></label>
+    <label class="field"><span>Weather conditions</span><textarea name="conditions" rows="3" ${mark}>${esc(note || '')}</textarea></label>`
 }
 
 function readingFields(machine, ending) {
@@ -1554,44 +1567,50 @@ function openTimelineId(nextId) {
   return state.timelineOpenId ?? nextId
 }
 
-function finishActions(step, stop) {
+function siteActions(step, stop, plan) {
   const site = step.site || stop
   const sand = site.workflow === 'sanding' ? (state.catalog?.sandSteps || []).map((item) => `<button class="tap" type="button" data-act="set-sand" data-id="${esc(site.id)}" data-yards="${item.yards}"><span class="tap-title">${esc(item.label)}</span></button>`).join('') : ''
   const haul = site.workflow === 'hauling' ? `<button class="tap" type="button" data-act="add-load" data-id="${esc(site.id)}"><span class="tap-title">Add a load</span></button>` : ''
+  const clockedIn = Boolean(stop.clockedIn)
+  const clock = clockedIn
+    ? `<button type="button" class="primary" data-act="stop-site" data-id="${esc(site.id)}" data-name="${esc(stop.siteName)}">Stop</button>`
+    : `<button type="button" class="primary" data-act="prompt-start-site" data-id="${esc(site.id)}" data-name="${esc(stop.siteName)}">Start</button>`
   return `${sand}${haul}
     <label class="field"><span>Comment</span><textarea data-site-comment data-stop="${esc(site.id)}">${esc(state.siteComment || '')}</textarea></label>
-    <button type="button" class="primary done" data-act="finish-site" data-id="${esc(site.id)}" data-outcome="complete"><span class="tap-title">Done</span><span class="done-line">The site is complete</span></button>
-    <button type="button" class="tap" data-act="finish-site" data-id="${esc(site.id)}" data-outcome="partial"><span class="tap-title">Partly done</span><span class="muted">It goes back on the plan later.</span></button>
+    ${clock}
     <button type="button" class="tap" data-act="open-swap" data-id="${esc(site.id)}"><span class="tap-title">Swap machine</span></button>`
 }
 
-function operatorTimeline(plan, step, canStart) {
+function operatorTimeline(plan, step, canClock) {
   const nextId = step.site?.id || ''
   return `<div class="timeline">${plan.stops.map((stop) => {
-    const done = Boolean(stop.endedAt)
-    const working = !done && stop.id === nextId && ['start-meter', 'finish', 'end-meter'].includes(step.step)
+    const working = stop.id === nextId && step.step === 'on-site'
     const open = working || openTimelineId(nextId) === stop.id
     const name = stop.isReturn ? `Return · ${stop.siteName}` : stop.siteName
     const begin = stop.expectedStart || stop.windowStart
     const leaveAt = stop.releaseAt
-    const when = done
-      ? `Done · ${stop.startedLabel || '—'}–${stop.endedLabel || '—'}`
+    const when = stop.clockedIn
+      ? `On site · ${stop.startedLabel || '—'}`
+      : stop.started
+        ? `Stopped · ${stop.startedLabel || '—'}–${stop.endedLabel || '—'}`
         : leaveAt
-        ? `${clockLabel(stop.windowStart)} · leave ${clockLabel(leaveAt)}`
-        : `${clockLabel(begin)}–${clockLabel(stop.windowEnd)}`
+          ? `${clockLabel(stop.windowStart)} · leave ${clockLabel(leaveAt)}`
+          : `${clockLabel(begin)}–${clockLabel(stop.windowEnd)}`
     const head = `<span class="line-copy"><span class="line-name">${working ? '<span class="now">Now</span>' : ''}${esc(name)}</span><span class="line-when">${esc(when)}</span></span>`
     const toggle = working
       ? `<div class="line-toggle" aria-current="true">${head}</div>`
       : `<button type="button" class="line-toggle" data-act="toggle-timeline" data-id="${esc(stop.id)}" data-next="${esc(nextId)}" aria-expanded="${open ? 'true' : 'false'}" aria-label="${esc(name)}, ${open ? 'hide' : 'show'} details">${head}<span class="line-mark" aria-hidden="true">${open ? 'Hide' : 'Show'}</span></button>`
     const body = working
-      ? `${currentSiteFacts(step, stop)}${step.step === 'finish' ? finishActions(step, stop) : ''}`
+      ? `${currentSiteFacts(step, stop)}${siteActions(step, stop, plan)}`
       : `<p>Expected start ${esc(clockLabel(stop.expectedStart || stop.windowStart))}</p>
         ${stop.joinTeam ? `<p>Join team ${esc(stop.joinTeam)} at ${esc(clockLabel(stop.expectedStart))}</p>` : ''}
         ${leaveAt ? `<p>Leave at ${esc(clockLabel(leaveAt))}</p>` : `<p>Expected end ${esc(clockLabel(stop.windowEnd))}</p>`}
         <p><span class="muted">Hazards</span> ${esc(stop.hazards || 'None')}</p>
         <p><span class="muted">Notes</span> ${esc(stop.notes || 'None')}</p>
         ${companyLines(stop)}
-        ${done || !canStart ? '' : `<button type="button" class="primary" data-act="start-site" data-id="${esc(stop.id)}" data-name="${esc(stop.siteName)}">Start ${esc(name)}</button>`}`
+        ${!canClock ? '' : stop.clockedIn
+          ? `<button type="button" class="primary" data-act="stop-site" data-id="${esc(stop.id)}" data-name="${esc(stop.siteName)}">Stop</button>`
+          : `<button type="button" class="primary" data-act="prompt-start-site" data-id="${esc(stop.id)}" data-name="${esc(stop.siteName)}">Start</button>`}`
     return `<div class="timeline-stop${working ? ' is-current' : ''}">
       ${toggle}
       ${open ? `<div class="line-card">${body}</div>` : ''}
@@ -1599,21 +1618,36 @@ function operatorTimeline(plan, step, canStart) {
   }).join('')}</div>`
 }
 
-function readingModal(step) {
-  const site = step.site
+function readingModal(step, plan) {
   const machine = step.machine
   const ending = step.step === 'end-meter'
-  if (!site || !machine || (step.step !== 'start-meter' && step.step !== 'end-meter')) return ''
-  const name = site.isReturn ? `Return · ${site.siteName}` : site.siteName
+  if (!machine || (step.step !== 'open-shift' && step.step !== 'end-meter')) return ''
+  const title = ending ? 'Ending reading' : 'Start the shift'
   return `<div class="modal-back" id="reading-modal">
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="reading-title">
-      <p id="reading-title" class="reading-title">${ending ? 'Ending reading' : 'Starting reading'}</p>
-      <p>${esc(name)}</p>
+      <p id="reading-title" class="reading-title">${title}</p>
       ${machine.code ? `<p class="machine-code">${esc(machine.code)}</p>` : ''}
-      <form class="stack" data-form="${ending ? 'end-reading' : 'start-reading'}">
-        <input type="hidden" name="stopId" value="${esc(site.id)}"><input type="hidden" name="machineId" value="${esc(machine.id)}">
+      <form class="stack" data-form="${ending ? 'end-reading' : 'open-shift'}">
+        <input type="hidden" name="machineId" value="${esc(machine.id)}">
+        ${ending ? '' : weatherFields(plan, step, true)}
         ${readingFields(machine, ending)}
-        <button class="primary" type="submit">${ending ? 'Save ending reading' : 'Confirm starting reading'}</button>
+        <button class="primary" type="submit">${ending ? 'Save ending reading' : 'Open shift'}</button>
+      </form>
+    </div>
+  </div>`
+}
+
+function siteWeatherModal(plan, stopId, siteName) {
+  if (state.weatherPrompt !== stopId) return ''
+  return `<div class="modal-back" id="reading-modal">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="reading-title">
+      <p id="reading-title" class="reading-title">Weather at ${esc(siteName)}</p>
+      <p class="muted">Change it only if it has changed.</p>
+      <form class="stack" data-form="site-weather">
+        <input type="hidden" name="stopId" value="${esc(stopId)}">
+        ${weatherFields(plan, plan.shiftStep, true)}
+        <button class="primary" type="submit">Start</button>
+        <button class="back" type="button" data-act="cancel-weather">Cancel</button>
       </form>
     </div>
   </div>`
@@ -1623,20 +1657,20 @@ function wizardBody(plan) {
   const step = plan.shiftStep || { step: 'waiting', machine: null, site: null, others: [] }
   const site = step.site
   const machine = step.machine
-  if (step.step === 'stopped') return '<p class="banner">The day is stopped.</p>'
   if (step.step === 'go') {
     return `<p class="ok">It's a go. Start ${esc(step.startLabel)}.</p>
       <button type="button" class="primary" data-act="start-shift">Start Shift</button>
       <p class="kicker">The plan</p>
       ${operatorTimeline(plan, step, false)}`
   }
-  if (step.step === 'finish' && site && state.commentFor !== site.id) {
+  if (step.step === 'on-site' && site && state.commentFor !== site.id) {
     const noted = (plan.stops || []).find((item) => item.id === site.id) || {}
     state.commentFor = site.id
     state.siteComment = noted.driverNote || ''
   }
-  const showPlanLabel = step.step === 'machine'
-  const planBelow = `${showPlanLabel ? '<p class="kicker">The plan</p>' : ''}${operatorTimeline(plan, step, step.step === 'start')}`
+  const canClock = step.step === 'active' || step.step === 'on-site'
+  const showPlanLabel = step.step === 'machine' || step.step === 'open-shift'
+  const planBelow = `${showPlanLabel ? '<p class="kicker">The plan</p>' : ''}${operatorTimeline(plan, step, canClock)}`
   if (step.step === 'machine') {
     const picker = machine
       ? `<p>Confirm the machine you are using.</p><button type="button" class="tap" data-act="claim-machine" data-id="${esc(machine.id)}" data-code="${esc(machine.code)}"><span class="tap-title">${esc(machine.code)}</span></button>`
@@ -1649,17 +1683,24 @@ function wizardBody(plan) {
       })()
     return `${picker}${planBelow}`
   }
-  if (step.step === 'start' || step.step === 'done') {
-    return `${step.step === 'done' ? '<p class="ok">The plan is done.</p>' : ''}${planBelow}`
+  if (step.step === 'open-shift' && machine) {
+    return `${planBelow}${readingModal(step, plan)}`
   }
-  if ((step.step === 'start-meter' || step.step === 'end-meter') && site && machine) {
-    return `${planBelow}${readingModal(step)}`
+  if (step.step === 'end-meter' && machine) {
+    return `${planBelow}${readingModal(step, plan)}`
   }
-  if (step.step === 'finish' && site) return planBelow
+  if (step.step === 'active' || step.step === 'on-site' || step.step === 'done') {
+    const promptStop = state.weatherPrompt
+      ? (plan.stops || []).find((item) => item.id === state.weatherPrompt)
+      : null
+    const weather = promptStop ? siteWeatherModal(plan, promptStop.id, promptStop.isReturn ? `Return · ${promptStop.siteName}` : promptStop.siteName) : ''
+    return `${step.step === 'done' ? '<p class="ok">The plan is done.</p>' : ''}${planBelow}${weather}`
+  }
+  if (step.step === 'stopped') return '<p class="banner">The day is stopped.</p>'
   return `${plan.day?.triggerResult ? '' : '<p class="muted">The day has not started.</p>'}
     ${plan.stops.map((stop) => `<p class="tap"><span class="tap-title">${esc(stop.isReturn ? `Return · ${stop.siteName}` : stop.siteName)}</span><span class="muted">${esc(stop.windowLabel)}</span></p>`).join('') || '<p class="empty">Nothing is assigned for today.</p>'}
     <form class="stack" data-form="weather">
-      <label class="field"><span>Day's weather</span><input name="note" value="${esc(plan.day?.weatherNote || '')}"></label>
+      ${weatherFields(plan, step, false)}
       <button class="primary" type="submit">Save weather</button>
     </form>`
 }
@@ -1688,6 +1729,8 @@ async function operatorHome() {
   const asDispatcher = state.me.role === 'dispatcher'
   const title = step.step === 'go' ? "It's a go"
     : step.step === 'machine' ? 'Which machine are you using?'
+    : step.step === 'open-shift' ? 'Open the shift'
+    : step.step === 'end-meter' ? 'Ending reading'
     : step.step === 'stopped' ? 'The day is stopped'
     : step.step === 'done' ? "That's the list"
     : 'The plan'
@@ -2362,32 +2405,66 @@ const actions = {
     state.plan = result.payload
     go(`#/plan/${button.dataset.workflow}`, 'That site is coming back later.')
   },
+  'prompt-start-site'(button) {
+    state.weatherPrompt = button.dataset.id
+    state.weatherPromptName = button.dataset.name || ''
+    draw()
+  },
+  'cancel-weather'() {
+    state.weatherPrompt = ''
+    state.weatherPromptName = ''
+    draw()
+  },
   async 'start-site'(button) {
     const result = await api('/api/operator/start', { method: 'POST', body: {
       operatorId: currentOperatorId(), stopId: button.dataset.id,
     } })
     if (result.status !== 200) return fail(result.payload.error)
+    state.weatherPrompt = ''
     go('#/operator', `Start ${button.dataset.name}.`)
   },
-  async 'start-reading'(data) {
+  async 'site-weather'(data) {
+    const comment = document.querySelector('[data-site-comment]')?.value ?? state.siteComment ?? ''
+    const result = await api('/api/operator/start', { method: 'POST', body: {
+      operatorId: currentOperatorId(),
+      stopId: data.stopId,
+      temperature: numberOrNull(data.temperature),
+      note: data.conditions,
+      comment,
+    } })
+    if (result.status !== 200) return fail(result.payload.error)
+    state.weatherPrompt = ''
+    state.weatherPromptName = ''
+    clearOperatorDraft()
+    go('#/operator', 'Started.')
+  },
+  async 'open-shift'(data) {
     const result = await api('/api/meters/start', { method: 'POST', body: {
-      stopId: data.stopId, machineId: data.machineId, operatorId: currentOperatorId(),
+      date: state.date,
+      shift: state.shift,
+      machineId: data.machineId,
+      operatorId: currentOperatorId(),
       readings: { hours: numberOrNull(data.hours), km: numberOrNull(data.km) },
+      temperature: numberOrNull(data.temperature),
+      note: data.conditions,
     } })
     if (result.status !== 200) return fail(result.payload.error)
     clearOperatorDraft()
-    go('#/operator', 'Starting reading saved.')
+    go('#/operator', 'Shift opened.')
   },
-  async 'finish-site'(button) {
+  async 'start-reading'(data) {
+    return actions['open-shift'](data)
+  },
+  async 'stop-site'(button) {
     const comment = document.querySelector('[data-site-comment]')?.value ?? state.siteComment ?? ''
-    const result = await api('/api/operator/finish', { method: 'POST', body: {
-      operatorId: currentOperatorId(), stopId: button.dataset.id, outcome: button.dataset.outcome, comment,
+    const result = await api('/api/operator/stop', { method: 'POST', body: {
+      operatorId: currentOperatorId(), stopId: button.dataset.id, comment,
     } })
     if (result.status !== 200) return fail(result.payload.error)
     state.siteComment = ''
     state.commentFor = ''
     clearOperatorDraft()
-    go('#/operator', button.dataset.outcome === 'partial' ? 'Partly done. It goes back on the plan later.' : 'The site is complete.')
+    go('#/operator', `Stopped at ${button.dataset.name}.`)
   },
   'open-swap'(button) {
     state.siteComment = document.querySelector('[data-site-comment]')?.value ?? state.siteComment ?? ''
@@ -2396,7 +2473,10 @@ const actions = {
   },
   async 'end-reading'(data) {
     const result = await api('/api/operator/close', { method: 'POST', body: {
-      stopId: data.stopId, operatorId: currentOperatorId(),
+      date: state.date,
+      shift: state.shift,
+      machineId: data.machineId,
+      operatorId: currentOperatorId(),
       readings: { hours: numberOrNull(data.hours), km: numberOrNull(data.km) },
     } })
     if (result.status !== 200) return fail(result.payload.error)
@@ -2526,7 +2606,12 @@ const actions = {
     draw()
   },
   async weather(data) {
-    const result = await api('/api/weather', { method: 'POST', body: { date: state.date, shift: state.shift, note: data.note } })
+    const result = await api('/api/weather', { method: 'POST', body: {
+      date: state.date,
+      shift: state.shift,
+      note: data.conditions || data.note,
+      temperature: numberOrNull(data.temperature),
+    } })
     if (result.status !== 200) return fail(result.payload.error)
     go('#/operator', 'Weather saved for the day.')
   },
