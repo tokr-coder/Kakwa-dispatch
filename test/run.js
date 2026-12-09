@@ -9,7 +9,7 @@ import mysql from 'mysql2/promise'
 const database = 'kakwa_test'
 
 const started = await testEnv()
-const child = spawn(process.execPath, ['--test', '--test-concurrency=1', 'test/api.test.js', 'test/mysql-env.test.js'], {
+const child = spawn(process.execPath, ['--test', '--test-concurrency=1', 'test/timeline.test.js', 'test/api.test.js', 'test/mysql-env.test.js'], {
   cwd: process.cwd(),
   stdio: 'inherit',
   env: started.env,
