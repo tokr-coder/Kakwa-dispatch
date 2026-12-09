@@ -110,6 +110,7 @@ const SCHEMA = [
   work_date VARCHAR(10) NOT NULL,
   shift VARCHAR(16) NOT NULL DEFAULT 'morning',
   weather_note TEXT,
+  weather_temp DOUBLE,
   snow_inches DOUBLE,
   trigger_at VARCHAR(40),
   trigger_result VARCHAR(16),
@@ -171,7 +172,8 @@ const SCHEMA = [
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
   `CREATE TABLE IF NOT EXISTS meter_stints (
   id VARCHAR(64) NOT NULL,
-  ticket_id VARCHAR(64) NOT NULL,
+  day_id VARCHAR(64),
+  ticket_id VARCHAR(64),
   machine_id VARCHAR(64) NOT NULL,
   operator_id VARCHAR(64) NOT NULL,
   meter VARCHAR(16) NOT NULL,
@@ -180,6 +182,16 @@ const SCHEMA = [
   started_at VARCHAR(40) NOT NULL,
   ended_at VARCHAR(40),
   PRIMARY KEY (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+  `CREATE TABLE IF NOT EXISTS site_intervals (
+  id VARCHAR(64) NOT NULL,
+  stop_id VARCHAR(64) NOT NULL,
+  operator_id VARCHAR(64) NOT NULL,
+  started_at VARCHAR(40) NOT NULL,
+  ended_at VARCHAR(40),
+  PRIMARY KEY (id),
+  KEY site_intervals_stop (stop_id),
+  KEY site_intervals_operator (operator_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
   `CREATE TABLE IF NOT EXISTS messages (
   id VARCHAR(64) NOT NULL,
@@ -234,6 +246,7 @@ const SCHEMA = [
   pending_stop_id VARCHAR(64),
   pending_outcome VARCHAR(16),
   shift_started INT NOT NULL DEFAULT 0,
+  shift_ready INT NOT NULL DEFAULT 0,
   PRIMARY KEY (day_id, operator_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
   `CREATE TABLE IF NOT EXISTS push_subscriptions (
@@ -265,6 +278,9 @@ function migrate(db) {
   ).all().map((row) => row.name)
   if (columns.length && !columns.includes('stopped_at')) {
     db.exec('ALTER TABLE days ADD COLUMN stopped_at VARCHAR(40)')
+  }
+  if (columns.length && !columns.includes('weather_temp')) {
+    db.exec('ALTER TABLE days ADD COLUMN weather_temp DOUBLE NULL')
   }
   if (!columns.includes('shift')) {
     db.exec(`ALTER TABLE days ADD COLUMN shift VARCHAR(16) NOT NULL DEFAULT 'morning'`)
@@ -317,6 +333,35 @@ function migrate(db) {
   if (shiftColumns.length && !shiftColumns.includes('shift_started')) {
     db.exec('ALTER TABLE operator_shifts ADD COLUMN shift_started INT NOT NULL DEFAULT 0')
   }
+  if (shiftColumns.length && !shiftColumns.includes('shift_ready')) {
+    db.exec('ALTER TABLE operator_shifts ADD COLUMN shift_ready INT NOT NULL DEFAULT 0')
+  }
+  const meterColumns = db.prepare(
+    `SELECT COLUMN_NAME AS name, IS_NULLABLE AS nullable FROM information_schema.COLUMNS
+     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'meter_stints'`,
+  ).all()
+  const meterNames = meterColumns.map((row) => row.name)
+  if (meterNames.length && !meterNames.includes('day_id')) {
+    db.exec('ALTER TABLE meter_stints ADD COLUMN day_id VARCHAR(64) NULL')
+  }
+  const ticketCol = meterColumns.find((row) => row.name === 'ticket_id')
+  if (ticketCol?.nullable === 'NO') {
+    db.exec('ALTER TABLE meter_stints MODIFY ticket_id VARCHAR(64) NULL')
+  }
+  db.exec(`UPDATE meter_stints
+    JOIN tickets ON tickets.id = meter_stints.ticket_id
+    SET meter_stints.day_id = tickets.day_id
+    WHERE meter_stints.day_id IS NULL AND meter_stints.ticket_id IS NOT NULL`)
+  db.exec(`CREATE TABLE IF NOT EXISTS site_intervals (
+  id VARCHAR(64) NOT NULL,
+  stop_id VARCHAR(64) NOT NULL,
+  operator_id VARCHAR(64) NOT NULL,
+  started_at VARCHAR(40) NOT NULL,
+  ended_at VARCHAR(40),
+  PRIMARY KEY (id),
+  KEY site_intervals_stop (stop_id),
+  KEY site_intervals_operator (operator_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`)
   const groups = db.prepare('SELECT day_id, workflow, team_no FROM stops GROUP BY day_id, workflow, team_no').all()
   for (const group of groups) {
     const saved = db.prepare('SELECT id FROM team_crew WHERE day_id = ? AND workflow = ? AND team_no = ?').get(group.day_id, group.workflow, group.team_no)
