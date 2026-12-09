@@ -67,6 +67,7 @@ import {
   startMeter,
   startShift,
   startVisit,
+  stopVisit,
   switchSite,
   updateStop,
 } from './plan.js'
@@ -266,6 +267,9 @@ async function route(db, method, url, body, user, token, secure = false) {
   if (method === 'POST' && path === '/api/operator/start') {
     return { body: await startVisit(db, { ...body, operatorId: actingOperator(user, body.operatorId) }) }
   }
+  if (method === 'POST' && path === '/api/operator/stop') {
+    return { body: await stopVisit(db, { ...body, operatorId: actingOperator(user, body.operatorId) }) }
+  }
   if (method === 'POST' && path === '/api/operator/finish') {
     return { body: await finishVisit(db, { ...body, operatorId: actingOperator(user, body.operatorId) }) }
   }
@@ -285,7 +289,9 @@ async function route(db, method, url, body, user, token, secure = false) {
   if (method === 'POST' && path === '/api/breakdown') {
     return { body: breakdown(db, { ...body, operatorId: actingOperator(user, body.operatorId) }) }
   }
-  if (method === 'POST' && path === '/api/weather') return { body: setWeather(db, body.date, body.note, body.shift) }
+  if (method === 'POST' && path === '/api/weather') {
+    return { body: setWeather(db, body.date, body.note, body.shift, body.temperature ?? body.temp ?? body.weatherTemp) }
+  }
   if (method === 'POST' && path === '/api/sand') {
     return { body: await setSand(db, { ...body, operatorId: actingOperator(user, body.operatorId) }) }
   }
