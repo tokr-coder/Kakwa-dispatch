@@ -129,6 +129,7 @@ const SCHEMA = [
   window_start INT NOT NULL,
   window_end INT NOT NULL,
   release_at INT,
+  base_minutes INT,
   status VARCHAR(32) NOT NULL,
   hold_reason TEXT,
   released_start INT,
@@ -150,9 +151,24 @@ const SCHEMA = [
   operator_id VARCHAR(64) NOT NULL,
   machine_id VARCHAR(64),
   sort_order INT NOT NULL,
+  join_at INT,
   release_at INT,
   closed_at VARCHAR(40),
   PRIMARY KEY (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+  `CREATE TABLE IF NOT EXISTS crew_moves (
+  id VARCHAR(64) NOT NULL,
+  day_id VARCHAR(64) NOT NULL,
+  workflow VARCHAR(32) NOT NULL,
+  operator_id VARCHAR(64) NOT NULL,
+  from_stop_id VARCHAR(64) NOT NULL,
+  to_stop_id VARCHAR(64) NOT NULL,
+  at_minute INT NOT NULL,
+  machine_id VARCHAR(64),
+  PRIMARY KEY (id),
+  KEY crew_moves_day (day_id, workflow),
+  KEY crew_moves_from (from_stop_id),
+  KEY crew_moves_to (to_stop_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
   `CREATE TABLE IF NOT EXISTS tickets (
   id VARCHAR(64) NOT NULL,
@@ -312,6 +328,9 @@ function migrate(db) {
   if (stopColumns.length && !stopColumns.includes('team_no')) {
     db.exec('ALTER TABLE stops ADD COLUMN team_no INT NOT NULL DEFAULT 1')
   }
+  if (stopColumns.length && !stopColumns.includes('base_minutes')) {
+    db.exec('ALTER TABLE stops ADD COLUMN base_minutes INT NULL')
+  }
   for (const column of ['return_of VARCHAR(64)', 'outcome VARCHAR(16)', 'started_at VARCHAR(40)', 'ended_at VARCHAR(40)']) {
     const name = column.split(' ')[0]
     if (stopColumns.length && !stopColumns.includes(name)) db.exec(`ALTER TABLE stops ADD COLUMN ${column}`)
@@ -320,11 +339,32 @@ function migrate(db) {
     `SELECT COLUMN_NAME AS name FROM information_schema.COLUMNS
      WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'crew'`,
   ).all().map((row) => row.name)
+  if (crewColumns.length && !crewColumns.includes('join_at')) {
+    db.exec('ALTER TABLE crew ADD COLUMN join_at INT NULL')
+  }
   if (crewColumns.length && !crewColumns.includes('release_at')) {
     db.exec('ALTER TABLE crew ADD COLUMN release_at INT NULL')
   }
   if (crewColumns.length && !crewColumns.includes('closed_at')) {
     db.exec('ALTER TABLE crew ADD COLUMN closed_at VARCHAR(40) NULL')
+  }
+  db.exec(`CREATE TABLE IF NOT EXISTS crew_moves (
+  id VARCHAR(64) NOT NULL,
+  day_id VARCHAR(64) NOT NULL,
+  workflow VARCHAR(32) NOT NULL,
+  operator_id VARCHAR(64) NOT NULL,
+  from_stop_id VARCHAR(64) NOT NULL,
+  to_stop_id VARCHAR(64) NOT NULL,
+  at_minute INT NOT NULL,
+  machine_id VARCHAR(64),
+  PRIMARY KEY (id),
+  KEY crew_moves_day (day_id, workflow),
+  KEY crew_moves_from (from_stop_id),
+  KEY crew_moves_to (to_stop_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`)
+  if (stopColumns.length && stopColumns.includes('base_minutes')) {
+    db.exec(`UPDATE stops SET base_minutes = window_end - window_start
+      WHERE base_minutes IS NULL AND window_end > window_start`)
   }
   const shiftColumns = db.prepare(
     `SELECT COLUMN_NAME AS name FROM information_schema.COLUMNS
