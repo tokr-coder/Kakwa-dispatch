@@ -45,6 +45,20 @@ function client() {
   }
 }
 
+async function openOperatorShift(api, { date, machineId, hours, km, temperature = -8, note = 'Clear and cold' }) {
+  await api('/api/operator/shift', { method: 'POST', body: { date } })
+  const claimed = await api('/api/operator/machine', { method: 'POST', body: { date, machineId } })
+  assert.equal(claimed.status, 200, claimed.payload.error)
+  const readings = {}
+  if (hours != null) readings.hours = hours
+  if (km != null) readings.km = km
+  const opened = await api('/api/meters/start', { method: 'POST', body: {
+    date, machineId, readings, temperature, note,
+  } })
+  assert.equal(opened.status, 200, opened.payload.error)
+  return opened
+}
+
 test('dispatcher and backup can sign in; an operator cannot change setup', async () => {
   const dispatcher = client()
   const login = await dispatcher('/api/auth/login', { method: 'POST', body: { email: 'dispatcher@kakwa.example', password: 'spruce-day-shift' } })
@@ -173,21 +187,36 @@ test('meters, tickets, and exports keep one occurrence and hide internal fields 
     operatorIds: ['op-1', 'op-2'], machines: { 'op-1': 'ld-12', 'op-2': 'ld-07' },
   } })
   const stopId = created.payload.stop.id
+  const go = await dispatcher('/api/trigger', { method: 'POST', body: { date, decision: 'go', snow: 2 } })
+  assert.equal(go.status, 200, go.payload.error)
   const operator = client()
   await operator('/api/auth/login', { method: 'POST', body: { email: 'operator1@kakwa.example', password: 'operator-1-day' } })
-  const low = await operator('/api/meters/start', { method: 'POST', body: { stopId, machineId: 'ld-12', readings: { hours: 1000 } } })
+  await operator('/api/operator/shift', { method: 'POST', body: { date } })
+  await operator('/api/operator/machine', { method: 'POST', body: { date, machineId: 'ld-12' } })
+  const low = await operator('/api/meters/start', { method: 'POST', body: {
+    date, machineId: 'ld-12', readings: { hours: 1000 }, temperature: -5, note: 'Snow',
+  } })
   assert.equal(low.status, 400)
   assert.match(low.payload.error, /last meter/)
-  const started = await operator('/api/meters/start', { method: 'POST', body: { stopId, machineId: 'ld-12', readings: { hours: 1204.6 } } })
+  const started = await operator('/api/meters/start', { method: 'POST', body: {
+    date, machineId: 'ld-12', readings: { hours: 1204.6 }, temperature: -5, note: 'Snow',
+  } })
   assert.equal(started.status, 200, started.payload.error)
-  const earlyEnd = await operator('/api/meters/end', { method: 'POST', body: { stopId, machineId: 'ld-12', readings: { hours: 1200 } } })
+  const earlyEnd = await operator('/api/meters/end', { method: 'POST', body: { date, machineId: 'ld-12', readings: { hours: 1200 } } })
   assert.equal(earlyEnd.status, 400)
-  const ended = await operator('/api/meters/end', { method: 'POST', body: { stopId, machineId: 'ld-12', readings: { hours: 1210.1 } } })
+  const ended = await operator('/api/meters/end', { method: 'POST', body: { date, machineId: 'ld-12', readings: { hours: 1210.1 } } })
   assert.equal(ended.status, 200)
   const quiet = await operator('/api/messages?date=' + date)
   assert.equal(quiet.payload.messages.filter((message) => message.kind === 'job_start').length, 0)
   await operator('/api/preference', { method: 'POST', body: { notifyJobEdges: true } })
-  await operator('/api/clock', { method: 'POST', body: { stopId, edge: 'out' } })
+  const reopen = await operator('/api/meters/start', { method: 'POST', body: {
+    date, machineId: 'ld-12', readings: { hours: 1210.1 }, temperature: -5, note: 'Snow',
+  } })
+  assert.equal(reopen.status, 200, reopen.payload.error)
+  const clocked = await operator('/api/operator/start', { method: 'POST', body: { stopId, temperature: -5, note: 'Snow' } })
+  assert.equal(clocked.status, 200, clocked.payload.error)
+  const stopped = await operator('/api/operator/stop', { method: 'POST', body: { stopId } })
+  assert.equal(stopped.status, 200, stopped.payload.error)
   const noisy = await operator('/api/messages?date=' + date)
   const edge = noisy.payload.messages.find((message) => message.kind === 'job_end' && message.channel === 'push')
   assert.ok(edge)
@@ -560,22 +589,25 @@ test('a dispatcher can stop a triggered day, and the operator clocks in on a cla
   const waiting = before.payload.stops.find((stop) => stop.siteId === 'site-northgate')
   assert.equal(waiting.started, false)
   assert.equal(waiting.clockInLabel, '')
-  const claimed = await operator('/api/operator/machine', { method: 'POST', body: { date, machineId: 'ld-19' } })
-  assert.equal(claimed.status, 200, claimed.payload.error)
-  assert.equal(claimed.payload.stops[0].crew.find((seat) => seat.operatorId === 'op-1').machineId, 'ld-19')
-  const clocked = await operator('/api/clock', { method: 'POST', body: { stopId: first.payload.stop.id, edge: 'in' } })
+  const catalog = await api('/api/catalog')
+  const hours = catalog.payload.machines.find((machine) => machine.id === 'ld-19').lastHours
+  const opened = await openOperatorShift(operator, { date, machineId: 'ld-19', hours })
+  assert.equal(opened.payload.stops[0].crew.find((seat) => seat.operatorId === 'op-1').machineId, 'ld-19')
+  const clocked = await operator('/api/operator/start', { method: 'POST', body: {
+    stopId: first.payload.stop.id, temperature: -8, note: 'Clear and cold',
+  } })
   assert.equal(clocked.status, 200, clocked.payload.error)
-  assert.match(clocked.payload.clockInLabel, /\d/)
   const after = await operator('/api/operator?date=' + date)
   const started = after.payload.stops.find((stop) => stop.siteId === 'site-northgate')
   assert.equal(started.started, true)
-  assert.equal(started.clockInLabel, clocked.payload.clockInLabel)
+  assert.equal(started.clockedIn, true)
+  assert.match(started.clockInLabel, /\d/)
   const denied = await operator('/api/plan/stop', { method: 'POST', body: { date } })
   assert.equal(denied.status, 403)
   const stopped = await api('/api/plan/stop', { method: 'POST', body: { date } })
   assert.equal(stopped.status, 200, stopped.payload.error)
   assert.ok(stopped.payload.day.stoppedAt)
-  const late = await operator('/api/clock', { method: 'POST', body: { stopId: second.payload.stop.id, edge: 'in' } })
+  const late = await operator('/api/operator/start', { method: 'POST', body: { stopId: second.payload.stop.id } })
   assert.equal(late.status, 400)
   assert.match(late.payload.error, /The day is stopped/)
 })
@@ -628,7 +660,7 @@ test('a leave time puts the same site back later as a return', async () => {
   assert.match(repeat.payload.error, /already on the plan/)
 })
 
-test('the operator moves one step at a time, and a partial stop comes back', async () => {
+test('the operator opens the shift then freely starts and stops any site', async () => {
   const api = client()
   await api('/api/auth/login', { method: 'POST', body: { email: 'dispatcher@kakwa.example', password: 'spruce-day-shift' } })
   const date = addDays(today, 39)
@@ -650,38 +682,35 @@ test('the operator moves one step at a time, and a partial stop comes back', asy
   const startedShift = await operator('/api/operator/shift', { method: 'POST', body: { date } })
   assert.equal(startedShift.payload.shiftStep.step, 'machine')
   const claimed = await operator('/api/operator/machine', { method: 'POST', body: { date, machineId: 'ld-19' } })
-  assert.equal(claimed.payload.shiftStep.step, 'start')
-  assert.equal(claimed.payload.shiftStep.site.siteName.includes('Northgate'), true)
-  const started = await operator('/api/operator/start', { method: 'POST', body: { stopId: claimed.payload.shiftStep.site.id } })
-  assert.equal(started.status, 200, started.payload.error)
-  assert.equal(started.payload.shiftStep.step, 'start-meter')
+  assert.equal(claimed.payload.shiftStep.step, 'open-shift')
   const reading = await operator('/api/meters/start', { method: 'POST', body: {
-    stopId: claimed.payload.shiftStep.site.id, machineId: 'ld-19', readings: { hours: 1102.4 },
+    date, machineId: 'ld-19', readings: { hours: 1102.4 }, temperature: -10, note: 'Blowing snow',
   } })
   assert.equal(reading.status, 200, reading.payload.error)
-  const midway = await operator('/api/operator?date=' + date)
-  assert.equal(midway.payload.shiftStep.step, 'finish')
-  const partial = await operator('/api/operator/finish', { method: 'POST', body: {
-    stopId: claimed.payload.shiftStep.site.id, outcome: 'partial',
+  assert.equal(reading.payload.shiftStep.step, 'active')
+  assert.equal(reading.payload.day.weatherTemp, -10)
+  assert.equal(reading.payload.day.weatherNote, 'Blowing snow')
+  const started = await operator('/api/operator/start', { method: 'POST', body: {
+    stopId: first.payload.stop.id, temperature: -9, note: 'Blowing snow',
   } })
-  assert.equal(partial.payload.shiftStep.step, 'end-meter')
-  const closed = await operator('/api/operator/close', { method: 'POST', body: {
-    stopId: claimed.payload.shiftStep.site.id, readings: { hours: 1103 },
-  } })
-  assert.equal(closed.status, 200, closed.payload.error)
-  assert.equal(closed.payload.shiftStep.step, 'start')
-  assert.equal(closed.payload.shiftStep.site.siteName.includes('Pinnacle'), true)
-  const finished = closed.payload.stops.find((stop) => stop.id === first.payload.stop.id)
-  assert.ok(finished.endedAt)
+  assert.equal(started.status, 200, started.payload.error)
+  assert.equal(started.payload.shiftStep.step, 'on-site')
+  assert.equal(started.payload.shiftStep.site.id, first.payload.stop.id)
+  assert.equal(started.payload.day.weatherTemp, -9)
+  const stopped = await operator('/api/operator/stop', { method: 'POST', body: { stopId: first.payload.stop.id } })
+  assert.equal(stopped.status, 200, stopped.payload.error)
+  assert.equal(stopped.payload.shiftStep.step, 'active')
+  const finished = stopped.payload.stops.find((stop) => stop.id === first.payload.stop.id)
+  assert.equal(finished.clockedIn, false)
   assert.match(finished.startedLabel, /AM|PM/)
   assert.match(finished.endedLabel, /AM|PM/)
-  const upcoming = closed.payload.stops.find((stop) => stop.siteName.includes('Pinnacle') && !stop.endedAt)
-  assert.equal(upcoming.endedAt, '')
-  assert.ok(upcoming.windowLabel)
-  const plan = await api('/api/plan?date=' + date)
-  const back = plan.payload.stops.find((stop) => stop.isReturn)
-  assert.equal(back.siteId, 'site-northgate')
-  assert.equal(back.returnOf, first.payload.stop.id)
+  const next = await operator('/api/operator/start', { method: 'POST', body: {
+    stopId: second.payload.stop.id, temperature: -9, note: 'Blowing snow',
+  } })
+  assert.equal(next.status, 200, next.payload.error)
+  assert.equal(next.payload.shiftStep.site.siteName.includes('Pinnacle'), true)
+  const back = await api(`/api/stops/${first.payload.stop.id}/return`, { method: 'POST', body: {} })
+  assert.equal(back.status, 400)
 })
 
 test('a switch can move to another team or be canceled', async () => {
@@ -753,15 +782,17 @@ test('a site locks only after work has begun', async () => {
   assert.equal(edited.status, 200, edited.payload.error)
   const operator = client()
   await operator('/api/auth/login', { method: 'POST', body: { email: 'operator1@kakwa.example', password: 'operator-1-day' } })
-  const started = await operator('/api/operator/start', { method: 'POST', body: { stopId: first.payload.stop.id } })
+  const catalog = await api('/api/catalog')
+  const hours = catalog.payload.machines.find((machine) => machine.id === 'ld-19').lastHours
+  await openOperatorShift(operator, { date, machineId: 'ld-19', hours })
+  const started = await operator('/api/operator/start', { method: 'POST', body: {
+    stopId: first.payload.stop.id, temperature: -8, note: 'Clear and cold',
+  } })
   assert.equal(started.status, 200, started.payload.error)
-  const reading = await operator('/api/meters/start', { method: 'POST', body: { stopId: first.payload.stop.id, machineId: 'ld-19', readings: { hours: 1200 } } })
-  assert.equal(reading.status, 200, reading.payload.error)
-  const finished = await operator('/api/operator/finish', { method: 'POST', body: { stopId: first.payload.stop.id, outcome: 'complete' } })
-  assert.equal(finished.status, 200, finished.payload.error)
-  const closed = await operator('/api/operator/close', { method: 'POST', body: { stopId: first.payload.stop.id, readings: { hours: 1201 } } })
-  assert.equal(closed.status, 200, closed.payload.error)
-  const next = await operator('/api/operator/start', { method: 'POST', body: { stopId: second.payload.stop.id } })
+  await operator('/api/operator/stop', { method: 'POST', body: { stopId: first.payload.stop.id } })
+  const next = await operator('/api/operator/start', { method: 'POST', body: {
+    stopId: second.payload.stop.id, temperature: -8, note: 'Clear and cold',
+  } })
   assert.equal(next.status, 200, next.payload.error)
   const locked = await api(`/api/stops/${second.payload.stop.id}`, { method: 'PATCH', body: { note: 'too late' } })
   assert.equal(locked.status, 400)
@@ -853,7 +884,7 @@ test('a go is one get-ready message, and a bylaw hold names the site', async () 
   assert.match(holdNote[0].body, /Noise bylaw/)
 })
 
-test('a site comment is kept when the operator finishes, leaves it partly done, or reports a breakdown', async () => {
+test('a site comment is kept when the operator stops or reports a breakdown', async () => {
   const api = client()
   await api('/api/auth/login', { method: 'POST', body: { email: 'dispatcher@kakwa.example', password: 'spruce-day-shift' } })
   const done = addDays(today, 48)
@@ -866,12 +897,13 @@ test('a site comment is kept when the operator finishes, leaves it partly done, 
   assert.equal(go.status, 200, go.payload.error)
   const operator = client()
   await operator('/api/auth/login', { method: 'POST', body: { email: 'operator7@kakwa.example', password: 'operator-7-day' } })
-  const claimed = await operator('/api/operator/machine', { method: 'POST', body: { date: done, machineId: 'ht-2' } })
-  assert.equal(claimed.status, 200, claimed.payload.error)
-  const started = await operator('/api/operator/start', { method: 'POST', body: { stopId: finished.payload.stop.id } })
+  await openOperatorShift(operator, { date: done, machineId: 'ht-2' })
+  const started = await operator('/api/operator/start', { method: 'POST', body: {
+    stopId: finished.payload.stop.id, temperature: -8, note: 'Clear and cold',
+  } })
   assert.equal(started.status, 200, started.payload.error)
-  const complete = await operator('/api/operator/finish', { method: 'POST', body: {
-    stopId: finished.payload.stop.id, outcome: 'complete', comment: 'Gate was iced',
+  const complete = await operator('/api/operator/stop', { method: 'POST', body: {
+    stopId: finished.payload.stop.id, comment: 'Gate was iced',
   } })
   assert.equal(complete.status, 200, complete.payload.error)
   const saved = await api('/api/plan?date=' + done)
@@ -887,16 +919,18 @@ test('a site comment is kept when the operator finishes, leaves it partly done, 
   await api('/api/trigger', { method: 'POST', body: { date: held, decision: 'go' } })
   const other = client()
   await other('/api/auth/login', { method: 'POST', body: { email: 'operator6@kakwa.example', password: 'operator-6-day' } })
-  await other('/api/operator/machine', { method: 'POST', body: { date: held, machineId: 'ht-2' } })
-  await other('/api/operator/start', { method: 'POST', body: { stopId: partialStop.payload.stop.id } })
-  const partial = await other('/api/operator/finish', { method: 'POST', body: {
-    stopId: partialStop.payload.stop.id, outcome: 'partial', comment: '',
+  await openOperatorShift(other, { date: held, machineId: 'ht-2' })
+  await other('/api/operator/start', { method: 'POST', body: {
+    stopId: partialStop.payload.stop.id, temperature: -8, note: 'Clear and cold',
+  } })
+  const partial = await other('/api/operator/stop', { method: 'POST', body: {
+    stopId: partialStop.payload.stop.id, comment: '',
   } })
   assert.equal(partial.status, 200, partial.payload.error)
   const afterPartial = await api('/api/plan?date=' + held)
   const open = afterPartial.payload.stops.find((stop) => stop.id === partialStop.payload.stop.id)
   assert.equal(open.driverNote, '')
-  assert.equal(open.status, 'partial')
+  assert.equal(open.startedAt !== '', true)
 
   const broken = addDays(today, 50)
   const swapStop = await api('/api/stops', { method: 'POST', body: {
@@ -905,8 +939,10 @@ test('a site comment is kept when the operator finishes, leaves it partly done, 
   } })
   assert.equal(swapStop.status, 200, swapStop.payload.error)
   await api('/api/trigger', { method: 'POST', body: { date: broken, decision: 'go' } })
-  await operator('/api/operator/machine', { method: 'POST', body: { date: broken, machineId: 'ht-2' } })
-  await operator('/api/operator/start', { method: 'POST', body: { stopId: swapStop.payload.stop.id } })
+  await openOperatorShift(operator, { date: broken, machineId: 'ht-2' })
+  await operator('/api/operator/start', { method: 'POST', body: {
+    stopId: swapStop.payload.stop.id, temperature: -8, note: 'Clear and cold',
+  } })
   const swap = await operator('/api/breakdown', { method: 'POST', body: {
     stopId: swapStop.payload.stop.id, toMachineId: 'ht-5', note: 'Swap machine', siteComment: 'Hydraulic leak',
     starting: { km: 1001 },
@@ -927,22 +963,22 @@ test('a finished swap stays on the current site with the new machine', async () 
   } })
   assert.equal(only.status, 200, only.payload.error)
   assert.equal((await api('/api/trigger', { method: 'POST', body: { date: alone, decision: 'go' } })).status, 200)
-  assert.equal((await operator('/api/operator/machine', { method: 'POST', body: { date: alone, machineId: 'ld-19' } })).status, 200)
-  assert.equal((await operator('/api/operator/start', { method: 'POST', body: { stopId: only.payload.stop.id } })).status, 200)
-  const opened = await operator('/api/meters/start', { method: 'POST', body: {
-    stopId: only.payload.stop.id, machineId: 'ld-19', readings: { hours: 1201 },
-  } })
-  assert.equal(opened.status, 200, opened.payload.error)
+  const catalog = await api('/api/catalog')
+  const hoursOf = (id) => catalog.payload.machines.find((machine) => machine.id === id).lastHours
+  await openOperatorShift(operator, { date: alone, machineId: 'ld-19', hours: hoursOf('ld-19') })
+  assert.equal((await operator('/api/operator/start', { method: 'POST', body: {
+    stopId: only.payload.stop.id, temperature: -8, note: 'Clear and cold',
+  } })).status, 200)
   const swapped = await operator('/api/breakdown', { method: 'POST', body: {
-    stopId: only.payload.stop.id, toMachineId: 'ld-12', ending: { hours: 1202 }, starting: { hours: 1210.1 },
+    stopId: only.payload.stop.id, toMachineId: 'ld-12', ending: { hours: hoursOf('ld-19') + 1 }, starting: { hours: hoursOf('ld-12') },
   } })
   assert.equal(swapped.status, 200, swapped.payload.error)
   const stayed = await operator('/api/operator?date=' + alone)
-  assert.equal(stayed.payload.shiftStep.step, 'finish')
+  assert.equal(stayed.payload.shiftStep.step, 'on-site')
   assert.equal(stayed.payload.shiftStep.machine.id, 'ld-12')
   assert.equal(stayed.payload.shiftStep.site.id, only.payload.stop.id)
   const repeat = await operator('/api/meters/start', { method: 'POST', body: {
-    stopId: only.payload.stop.id, machineId: 'ld-12', readings: { hours: 1205 },
+    date: alone, machineId: 'ld-12', readings: { hours: hoursOf('ld-12') + 5 }, temperature: -8, note: 'Clear and cold',
   } })
   assert.equal(repeat.status, 400)
   assert.match(repeat.payload.error, /open meter/)
@@ -957,33 +993,33 @@ test('a finished swap stays on the current site with the new machine', async () 
   assert.equal(first.status, 200, first.payload.error)
   assert.equal(second.status, 200, second.payload.error)
   assert.equal((await api('/api/trigger', { method: 'POST', body: { date: later, decision: 'go' } })).status, 200)
-  assert.equal((await operator('/api/operator/machine', { method: 'POST', body: { date: later, machineId: 'ld-19' } })).status, 200)
-  assert.equal((await operator('/api/operator/start', { method: 'POST', body: { stopId: first.payload.stop.id } })).status, 200)
-  assert.equal((await operator('/api/meters/start', { method: 'POST', body: {
-    stopId: first.payload.stop.id, machineId: 'ld-19', readings: { hours: 1202 },
+  const fresh = await api('/api/catalog')
+  const laterHours = (id) => fresh.payload.machines.find((machine) => machine.id === id).lastHours
+  await openOperatorShift(operator, { date: later, machineId: 'ld-19', hours: laterHours('ld-19') })
+  assert.equal((await operator('/api/operator/start', { method: 'POST', body: {
+    stopId: first.payload.stop.id, temperature: -8, note: 'Clear and cold',
   } })).status, 200)
-  assert.equal((await operator('/api/operator/finish', { method: 'POST', body: {
-    stopId: first.payload.stop.id, outcome: 'complete', comment: '',
+  assert.equal((await operator('/api/operator/stop', { method: 'POST', body: {
+    stopId: first.payload.stop.id,
   } })).status, 200)
-  assert.equal((await operator('/api/operator/close', { method: 'POST', body: {
-    stopId: first.payload.stop.id, readings: { hours: 1203 },
-  } })).status, 200)
-  assert.equal((await operator('/api/operator/start', { method: 'POST', body: { stopId: second.payload.stop.id } })).status, 200)
-  assert.equal((await operator('/api/meters/start', { method: 'POST', body: {
-    stopId: second.payload.stop.id, machineId: 'ld-19', readings: { hours: 1203 },
+  assert.equal((await operator('/api/operator/start', { method: 'POST', body: {
+    stopId: second.payload.stop.id, temperature: -8, note: 'Clear and cold',
   } })).status, 200)
   const moved = await operator('/api/breakdown', { method: 'POST', body: {
-    stopId: second.payload.stop.id, toMachineId: 'ld-12', ending: { hours: 1204 }, starting: { hours: 1210.1 },
+    stopId: second.payload.stop.id,
+    toMachineId: 'ld-12',
+    ending: { hours: laterHours('ld-19') + 1 },
+    starting: { hours: laterHours('ld-12') },
   } })
   assert.equal(moved.status, 200, moved.payload.error)
   const onSite = await operator('/api/operator?date=' + later)
-  assert.equal(onSite.payload.shiftStep.step, 'finish')
+  assert.equal(onSite.payload.shiftStep.step, 'on-site')
   assert.equal(onSite.payload.shiftStep.machine.code, 'LD-12')
   assert.equal(onSite.payload.shiftStep.site.siteName.includes('Pinnacle'), true)
   const plan = await api('/api/plan?date=' + later)
   const doneSeat = plan.payload.stops.find((stop) => stop.id === first.payload.stop.id).crew[0]
   const liveSeat = plan.payload.stops.find((stop) => stop.id === second.payload.stop.id).crew.find((seat) => seat.operatorId === 'op-3')
-  assert.equal(doneSeat.machineId, 'ld-19')
+  assert.equal(doneSeat.machineId, 'ld-12')
   assert.equal(liveSeat.machineId, 'ld-12')
 })
 
@@ -1207,16 +1243,16 @@ test('each operator starts the shift, and a plan change keeps the machine they a
   assert.equal(waiting.payload.shiftStep.step, 'go')
   assert.equal((await first('/api/operator/shift', { method: 'POST', body: { date } })).status, 200)
   const claimed = await first('/api/operator/machine', { method: 'POST', body: { date, machineId: 'ld-19' } })
-  assert.equal(claimed.payload.shiftStep.step, 'start')
-  assert.equal(claimed.payload.stops.filter((stop) => !stop.endedAt).length, 2)
+  assert.equal(claimed.payload.shiftStep.step, 'open-shift')
+  assert.equal(claimed.payload.stops.length, 2)
   const still = await second('/api/operator?date=' + date)
   assert.equal(still.payload.shiftStep.step, 'go')
   const refreshed = await first('/api/operator?date=' + date)
-  assert.equal(refreshed.payload.shiftStep.step, 'start')
+  assert.equal(refreshed.payload.shiftStep.step, 'open-shift')
   const crew = await api('/api/plan/crew', { method: 'POST', body: { date, workflow: 'pushing', team: 1, operatorIds: ['op-1', 'op-2'] } })
   assert.equal(crew.status, 200, crew.payload.error)
   const after = await first('/api/operator?date=' + date)
-  assert.equal(after.payload.shiftStep.step, 'start')
+  assert.equal(after.payload.shiftStep.step, 'open-shift')
   assert.notEqual(after.payload.shiftStep.step, 'machine')
 })
 
@@ -1256,7 +1292,7 @@ test('turning notifications off removes the phone subscription', async () => {
   assert.equal(again.payload.saved, true)
 })
 
-test('one operator finishing a shared site leaves the other there to keep working', async () => {
+test('one operator stopping a shared site leaves the other there to keep working', async () => {
   const api = client()
   await api('/api/auth/login', { method: 'POST', body: { email: 'dispatcher@kakwa.example', password: 'spruce-day-shift' } })
   const date = addDays(today, 60)
@@ -1274,83 +1310,58 @@ test('one operator finishing a shared site leaves the other there to keep workin
   const second = client()
   await first('/api/auth/login', { method: 'POST', body: { email: 'operator1@kakwa.example', password: 'operator-1-day' } })
   await second('/api/auth/login', { method: 'POST', body: { email: 'operator2@kakwa.example', password: 'operator-2-day' } })
-  await first('/api/operator/shift', { method: 'POST', body: { date } })
-  await second('/api/operator/shift', { method: 'POST', body: { date } })
   const catalog = await api('/api/catalog')
   const hoursOf = (id) => catalog.payload.machines.find((machine) => machine.id === id).lastHours
   const firstStart = hoursOf('ld-19')
   const secondStart = hoursOf('ld-12')
-  const claimedFirst = await first('/api/operator/machine', { method: 'POST', body: { date, machineId: 'ld-19' } })
-  assert.equal(claimedFirst.status, 200, claimedFirst.payload.error)
-  const claimedSecond = await second('/api/operator/machine', { method: 'POST', body: { date, machineId: 'ld-12' } })
-  assert.equal(claimedSecond.status, 200, claimedSecond.payload.error)
-  const northgate = claimedFirst.payload.shiftStep.site.id
-  const started = await first('/api/operator/start', { method: 'POST', body: { stopId: northgate } })
+  await openOperatorShift(first, { date, machineId: 'ld-19', hours: firstStart })
+  await openOperatorShift(second, { date, machineId: 'ld-12', hours: secondStart })
+  const northgate = firstStop.payload.stop.id
+  const pinnacle = secondStop.payload.stop.id
+  const started = await first('/api/operator/start', { method: 'POST', body: {
+    stopId: northgate, temperature: -8, note: 'Clear and cold',
+  } })
   assert.equal(started.status, 200, started.payload.error)
-  await second('/api/operator/start', { method: 'POST', body: { stopId: northgate } })
-  const firstReading = await first('/api/meters/start', { method: 'POST', body: {
-    stopId: northgate, machineId: 'ld-19', readings: { hours: firstStart },
+  await second('/api/operator/start', { method: 'POST', body: {
+    stopId: northgate, temperature: -8, note: 'Clear and cold',
   } })
-  assert.equal(firstReading.status, 200, firstReading.payload.error)
-  const secondReading = await second('/api/meters/start', { method: 'POST', body: {
-    stopId: northgate, machineId: 'ld-12', readings: { hours: secondStart },
-  } })
-  assert.equal(secondReading.status, 200, secondReading.payload.error)
-  const marked = await first('/api/operator/finish', { method: 'POST', body: { stopId: northgate, outcome: 'complete' } })
-  assert.equal(marked.payload.shiftStep.step, 'end-meter')
-  const closed = await first('/api/operator/close', { method: 'POST', body: {
-    stopId: northgate, readings: { hours: firstStart + 0.5 },
-  } })
+  const closed = await first('/api/operator/stop', { method: 'POST', body: { stopId: northgate } })
   assert.equal(closed.status, 200, closed.payload.error)
-  assert.equal(closed.payload.shiftStep.step, 'start')
-  assert.equal(closed.payload.shiftStep.site.siteName.includes('Pinnacle'), true)
+  assert.equal(closed.payload.shiftStep.step, 'active')
   const held = await second('/api/operator?date=' + date)
-  assert.equal(held.payload.shiftStep.step, 'finish')
+  assert.equal(held.payload.shiftStep.step, 'on-site')
   assert.equal(held.payload.shiftStep.site.id, northgate)
   assert.equal(held.payload.shiftStep.finishedBy.includes('Operator 1'), true)
   const stillHere = held.payload.stops.find((stop) => stop.id === northgate)
-  assert.equal(stillHere.endedAt, '')
+  assert.equal(stillHere.clockedIn, true)
   assert.equal(stillHere.crew.find((seat) => seat.operatorId === 'op-1').closedAt.length > 0, true)
   assert.equal(stillHere.crew.find((seat) => seat.operatorId === 'op-2').closedAt, '')
-  const firstMeter = db.prepare(`SELECT end_reading FROM meter_stints WHERE operator_id = 'op-1' AND machine_id = 'ld-19' ORDER BY started_at DESC LIMIT 1`).get()
+  const firstMeter = db.prepare(`SELECT end_reading FROM meter_stints WHERE operator_id = 'op-1' AND machine_id = 'ld-19' AND end_reading IS NULL LIMIT 1`).get()
   const secondMeter = db.prepare(`SELECT end_reading FROM meter_stints WHERE operator_id = 'op-2' AND machine_id = 'ld-12' AND end_reading IS NULL LIMIT 1`).get()
-  assert.equal(firstMeter.end_reading, firstStart + 0.5)
+  assert.equal(firstMeter.end_reading, null)
   assert.equal(secondMeter.end_reading, null)
   const board = await api('/api/plan?date=' + date)
   const shared = board.payload.stops.find((stop) => stop.id === northgate)
-  assert.equal(shared.endedAt, '')
-  const blocked = await second('/api/operator/start', { method: 'POST', body: { stopId: closed.payload.shiftStep.site.id } })
-  assert.equal(blocked.status, 400)
-  const tooSoon = await second('/api/operator/close', { method: 'POST', body: { stopId: northgate, readings: { hours: secondStart + 0.5 } } })
-  assert.equal(tooSoon.status, 400)
-  const moved = await first('/api/operator/start', { method: 'POST', body: { stopId: closed.payload.shiftStep.site.id } })
+  assert.equal(shared.endedAt || '', '')
+  const moved = await first('/api/operator/start', { method: 'POST', body: {
+    stopId: pinnacle, temperature: -8, note: 'Clear and cold',
+  } })
   assert.equal(moved.status, 200, moved.payload.error)
-  const nextReading = await first('/api/meters/start', { method: 'POST', body: {
-    stopId: closed.payload.shiftStep.site.id, machineId: 'ld-19', readings: { hours: firstStart + 0.5 },
-  } })
-  assert.equal(nextReading.status, 200, nextReading.payload.error)
+  assert.equal(moved.payload.shiftStep.site.id, pinnacle)
   const still = await second('/api/operator?date=' + date)
-  assert.equal(still.payload.shiftStep.step, 'finish')
+  assert.equal(still.payload.shiftStep.step, 'on-site')
   assert.equal(still.payload.shiftStep.site.id, northgate)
-  const chosen = await second('/api/operator/finish', { method: 'POST', body: { stopId: northgate, outcome: 'complete' } })
-  assert.equal(chosen.status, 200, chosen.payload.error)
-  assert.equal(chosen.payload.shiftStep.step, 'end-meter')
-  const follow = await second('/api/operator/close', { method: 'POST', body: {
-    stopId: northgate, readings: { hours: secondStart + 0.5 },
-  } })
+  const follow = await second('/api/operator/stop', { method: 'POST', body: { stopId: northgate } })
   assert.equal(follow.status, 200, follow.payload.error)
-  assert.equal(follow.payload.shiftStep.step, 'start-meter')
-  assert.equal(follow.payload.shiftStep.site.siteName.includes('Pinnacle'), true)
-  const ownReading = await second('/api/meters/start', { method: 'POST', body: {
-    stopId: follow.payload.shiftStep.site.id, machineId: 'ld-12', readings: { hours: secondStart + 0.5 },
+  assert.equal(follow.payload.shiftStep.step, 'active')
+  const own = await second('/api/operator/start', { method: 'POST', body: {
+    stopId: pinnacle, temperature: -8, note: 'Clear and cold',
   } })
-  assert.equal(ownReading.status, 200, ownReading.payload.error)
-  const done = await api('/api/plan?date=' + date)
-  const finished = done.payload.stops.find((stop) => stop.id === northgate)
-  assert.notEqual(finished.endedAt, '')
+  assert.equal(own.status, 200, own.payload.error)
+  assert.equal(own.payload.shiftStep.site.siteName.includes('Pinnacle'), true)
 })
 
-test('a shared stop marked done still leaves the other operator working', async () => {
+test('a shared site keeps its own Start Stop intervals per operator', async () => {
   const api = client()
   await api('/api/auth/login', { method: 'POST', body: { email: 'dispatcher@kakwa.example', password: 'spruce-day-shift' } })
   const date = addDays(today, 61)
@@ -1368,50 +1379,41 @@ test('a shared stop marked done still leaves the other operator working', async 
   assert.equal(secondStop.status, 200, secondStop.payload.error)
   const go = await api('/api/trigger', { method: 'POST', body: { date, decision: 'go', snow: 2 } })
   assert.equal(go.payload.result, 'go')
-  db.prepare(`UPDATE meter_stints SET end_reading = start_reading, ended_at = ? WHERE operator_id IN ('op-1', 'op-2') AND end_reading IS NULL`).run(new Date().toISOString())
   const first = client()
   const second = client()
   await first('/api/auth/login', { method: 'POST', body: { email: 'operator1@kakwa.example', password: 'operator-1-day' } })
   await second('/api/auth/login', { method: 'POST', body: { email: 'operator2@kakwa.example', password: 'operator-2-day' } })
-  await first('/api/operator/shift', { method: 'POST', body: { date } })
-  await second('/api/operator/shift', { method: 'POST', body: { date } })
-  assert.equal((await first('/api/operator/machine', { method: 'POST', body: { date, machineId: 'ld-19' } })).status, 200)
-  assert.equal((await second('/api/operator/machine', { method: 'POST', body: { date, machineId: 'ld-07' } })).status, 200)
+  await openOperatorShift(first, { date, machineId: 'ld-19', hours: firstStart })
+  await openOperatorShift(second, { date, machineId: 'ld-07', hours: secondStart })
   const horizon = firstStop.payload.stop.id
   const cedar = secondStop.payload.stop.id
-  assert.equal((await first('/api/operator/start', { method: 'POST', body: { stopId: horizon } })).status, 200)
-  await second('/api/operator/start', { method: 'POST', body: { stopId: horizon } })
-  const firstReading = await first('/api/meters/start', { method: 'POST', body: { stopId: horizon, machineId: 'ld-19', readings: { hours: firstStart } } })
-  assert.equal(firstReading.status, 200, firstReading.payload.error)
-  const secondReading = await second('/api/meters/start', { method: 'POST', body: { stopId: horizon, machineId: 'ld-07', readings: { hours: secondStart } } })
-  assert.equal(secondReading.status, 200, secondReading.payload.error)
-  assert.equal((await first('/api/operator/finish', { method: 'POST', body: { stopId: horizon, outcome: 'complete' } })).payload.shiftStep.step, 'end-meter')
-  const closed = await first('/api/operator/close', { method: 'POST', body: { stopId: horizon, readings: { hours: firstStart + 0.4 } } })
+  assert.equal((await first('/api/operator/start', { method: 'POST', body: {
+    stopId: horizon, temperature: -8, note: 'Clear and cold',
+  } })).status, 200)
+  await second('/api/operator/start', { method: 'POST', body: {
+    stopId: horizon, temperature: -8, note: 'Clear and cold',
+  } })
+  const closed = await first('/api/operator/stop', { method: 'POST', body: { stopId: horizon } })
   assert.equal(closed.status, 200, closed.payload.error)
-  db.prepare('UPDATE stops SET ended_at = ?, status = ? WHERE id = ?').run(new Date().toISOString(), 'done', horizon)
   const held = await second('/api/operator?date=' + date)
-  assert.equal(held.payload.shiftStep.step, 'finish', held.payload.shiftStep.step)
+  assert.equal(held.payload.shiftStep.step, 'on-site')
   assert.equal(held.payload.shiftStep.site.id, horizon)
-  assert.equal(held.payload.shiftStep.site.siteName.includes('Horizon'), true)
   assert.equal(held.payload.shiftStep.finishedBy.includes('Operator 1'), true)
   const shown = held.payload.stops.find((stop) => stop.id === horizon)
-  assert.equal(shown.endedAt, '')
-  const blocked = await second('/api/meters/start', { method: 'POST', body: { stopId: cedar, machineId: 'ld-07', readings: { hours: secondStart } } })
-  assert.equal(blocked.status, 400)
-  assert.match(blocked.payload.error, /open meter|ending hours/i)
-  const chosen = await second('/api/operator/finish', { method: 'POST', body: { stopId: horizon, outcome: 'complete' } })
-  assert.equal(chosen.status, 200, chosen.payload.error)
-  assert.equal(chosen.payload.shiftStep.step, 'end-meter')
-  const follow = await second('/api/operator/close', { method: 'POST', body: { stopId: horizon, readings: { hours: secondStart + 0.4 } } })
-  assert.equal(follow.status, 200, follow.payload.error)
-  assert.notEqual(follow.payload.shiftStep.step, 'end-meter')
-  assert.equal(follow.payload.shiftStep.site.siteName.includes('Cedar'), true)
-  const started = await second('/api/operator/start', { method: 'POST', body: { stopId: follow.payload.shiftStep.site.id } })
-  assert.equal(started.status, 200, started.payload.error)
-  const reading = await second('/api/meters/start', { method: 'POST', body: {
-    stopId: follow.payload.shiftStep.site.id, machineId: 'ld-07', readings: { hours: secondStart + 0.4 },
+  assert.equal(shown.clockedIn, true)
+  const blocked = await second('/api/meters/start', { method: 'POST', body: {
+    date, machineId: 'ld-07', readings: { hours: secondStart }, temperature: -8, note: 'Clear and cold',
   } })
-  assert.equal(reading.status, 200, reading.payload.error)
+  assert.equal(blocked.status, 400)
+  assert.match(blocked.payload.error, /open meter/i)
+  const follow = await second('/api/operator/stop', { method: 'POST', body: { stopId: horizon } })
+  assert.equal(follow.status, 200, follow.payload.error)
+  assert.equal(follow.payload.shiftStep.step, 'active')
+  const started = await second('/api/operator/start', { method: 'POST', body: {
+    stopId: cedar, temperature: -8, note: 'Clear and cold',
+  } })
+  assert.equal(started.status, 200, started.payload.error)
+  assert.equal(started.payload.shiftStep.site.siteName.includes('Cedar'), true)
 })
 
 test('a site past its planned finish tells the operator to move on', async () => {
@@ -1430,12 +1432,20 @@ test('a site past its planned finish tells the operator to move on', async () =>
   assert.equal(go.payload.result, 'go')
   const operator = client()
   await operator('/api/auth/login', { method: 'POST', body: { email: 'operator6@kakwa.example', password: 'operator-6-day' } })
+  const catalog = await api('/api/catalog')
+  const hours = catalog.payload.machines.find((machine) => machine.id === 'ld-07').lastHours
   assert.equal((await operator('/api/operator/shift', { method: 'POST', body: { date, shift: 'night' } })).status, 200)
   assert.equal((await operator('/api/operator/machine', { method: 'POST', body: { date, shift: 'night', machineId: 'ld-07' } })).status, 200)
-  const started = await operator('/api/operator/start', { method: 'POST', body: { stopId: added.payload.stop.id } })
+  const opened = await operator('/api/meters/start', { method: 'POST', body: {
+    date, shift: 'night', machineId: 'ld-07', readings: { hours }, temperature: -8, note: 'Clear and cold',
+  } })
+  assert.equal(opened.status, 200, opened.payload.error)
+  const started = await operator('/api/operator/start', { method: 'POST', body: {
+    stopId: added.payload.stop.id, temperature: -8, note: 'Clear and cold',
+  } })
   assert.equal(started.status, 200, started.payload.error)
   const due = await operator('/api/operator?date=' + date + '&shift=night')
-  assert.equal(due.payload.shiftStep.step, 'start-meter')
+  assert.equal(due.payload.shiftStep.step, 'on-site')
   const leave = due.payload.boundaries.find((item) => item.kind === 'leave')
   assert.match(leave.text, /It is time to move on\. Horizon School should be finished\./)
   assert.equal(due.payload.overdue, null)
@@ -1477,11 +1487,14 @@ test('starting a shared site leaves the other operator on Start Shift', async ()
   const second = client()
   await first('/api/auth/login', { method: 'POST', body: { email: 'operator1@kakwa.example', password: 'operator-1-day' } })
   await second('/api/auth/login', { method: 'POST', body: { email: 'operator2@kakwa.example', password: 'operator-2-day' } })
-  assert.equal((await second('/api/operator/shift', { method: 'POST', body: { date } })).status, 200)
-  assert.equal((await second('/api/operator/machine', { method: 'POST', body: { date, machineId: 'ld-19' } })).status, 200)
-  const started = await second('/api/operator/start', { method: 'POST', body: { stopId: added.payload.stop.id } })
+  const catalog = await api('/api/catalog')
+  const hours = catalog.payload.machines.find((machine) => machine.id === 'ld-19').lastHours
+  await openOperatorShift(second, { date, machineId: 'ld-19', hours })
+  const started = await second('/api/operator/start', { method: 'POST', body: {
+    stopId: added.payload.stop.id, temperature: -8, note: 'Clear and cold',
+  } })
   assert.equal(started.status, 200, started.payload.error)
-  assert.equal(started.payload.shiftStep.step, 'start-meter')
+  assert.equal(started.payload.shiftStep.step, 'on-site')
   const waiting = await first('/api/operator?date=' + date)
   assert.equal(waiting.payload.shiftStep.step, 'go')
   const joined = await first('/api/operator/shift', { method: 'POST', body: { date } })
@@ -1489,8 +1502,7 @@ test('starting a shared site leaves the other operator on Start Shift', async ()
   assert.equal(joined.payload.shiftStep.step, 'machine')
   const claimed = await first('/api/operator/machine', { method: 'POST', body: { date, machineId: 'ld-12' } })
   assert.equal(claimed.status, 200, claimed.payload.error)
-  assert.equal(claimed.payload.shiftStep.step, 'start-meter')
-  assert.equal(claimed.payload.shiftStep.site.id, added.payload.stop.id)
+  assert.equal(claimed.payload.shiftStep.step, 'open-shift')
 })
 
 test('both operators still on the site are told to move on at UTC-6', async () => {
@@ -1509,12 +1521,20 @@ test('both operators still on the site are told to move on at UTC-6', async () =
   const second = client()
   await first('/api/auth/login', { method: 'POST', body: { email: 'operator3@kakwa.example', password: 'operator-3-day' } })
   await second('/api/auth/login', { method: 'POST', body: { email: 'operator4@kakwa.example', password: 'operator-4-day' } })
-  for (const [operator, machine] of [[first, 'st-6'], [second, 'st-3']]) {
+  const catalog = await api('/api/catalog')
+  for (const [operator, machineId] of [[first, 'st-6'], [second, 'st-3']]) {
+    const hours = catalog.payload.machines.find((machine) => machine.id === machineId).lastKm
     const shift = await operator('/api/operator/shift', { method: 'POST', body: { date, shift: 'night' } })
     assert.equal(shift.status, 200, shift.payload.error)
-    const claimed = await operator('/api/operator/machine', { method: 'POST', body: { date, shift: 'night', machineId: machine } })
+    const claimed = await operator('/api/operator/machine', { method: 'POST', body: { date, shift: 'night', machineId } })
     assert.equal(claimed.status, 200, claimed.payload.error)
-    const started = await operator('/api/operator/start', { method: 'POST', body: { stopId: added.payload.stop.id } })
+    const opened = await operator('/api/meters/start', { method: 'POST', body: {
+      date, shift: 'night', machineId, readings: { km: hours }, temperature: -8, note: 'Clear and cold',
+    } })
+    assert.equal(opened.status, 200, opened.payload.error)
+    const started = await operator('/api/operator/start', { method: 'POST', body: {
+      stopId: added.payload.stop.id, temperature: -8, note: 'Clear and cold',
+    } })
     assert.equal(started.status, 200, started.payload.error)
   }
   const one = await first('/api/operator?date=' + date + '&shift=night')
