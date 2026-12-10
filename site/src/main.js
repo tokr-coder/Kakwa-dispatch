@@ -10,15 +10,34 @@ import {
 
 const TIMELINE_PX_PER_MIN = 1.25
 const TIMELINE_MAX_COLUMNS = 5
-const TIMELINE_COL_WIDTH = 220
+const TIMELINE_COL_WIDTH = 320
+const TIMELINE_SCROLL_PAD = 160
 const MOVE_COLORS = ['#8b0e04', '#8d5a12', '#1c5c4a', '#2f5d8a', '#a34a1a', '#4a6741']
 
 function moveColorMap(moves = []) {
   const colors = new Map()
-  moves.forEach((move, index) => {
-    colors.set(move.id, MOVE_COLORS[index % MOVE_COLORS.length])
-  })
+  const byMinute = new Map()
+  let colorIndex = 0
+  const sorted = [...moves].sort((a, b) => (a.atMinute - b.atMinute) || String(a.id).localeCompare(String(b.id)))
+  for (const move of sorted) {
+    const key = move.atMinute
+    if (!byMinute.has(key)) {
+      byMinute.set(key, MOVE_COLORS[colorIndex % MOVE_COLORS.length])
+      colorIndex += 1
+    }
+    colors.set(move.id, byMinute.get(key))
+  }
   return colors
+}
+
+function movesGroupedByMinute(moves = []) {
+  const groups = new Map()
+  for (const move of moves) {
+    const key = move.atMinute
+    if (!groups.has(key)) groups.set(key, [])
+    groups.get(key).push(move)
+  }
+  return [...groups.entries()].sort((a, b) => a[0] - b[0])
 }
 
 function moveColorStyle(color) {
@@ -790,14 +809,18 @@ function planTimelineBoard(workflow, plan) {
     const top = (minute - spine.rangeStart) * TIMELINE_PX_PER_MIN
     return `<div class="plan-hour" style="top:${top}px"><span>${esc(clockLabel(formatMinutes(minute)))}</span></div>`
   }).join('')
-  const ticks = moves.map((move) => {
-    const top = (move.atMinute - spine.rangeStart) * TIMELINE_PX_PER_MIN
-    const on = highlight && highlight.moveId === move.id
-    const color = colors.get(move.id) || MOVE_COLORS[0]
-    return `<button type="button" class="plan-tick ${on ? 'is-on' : ''}" style="top:${top}px;${moveColorStyle(color)}" data-act="focus-move" data-move="${esc(move.id)}" data-from="${esc(move.fromStopId)}" data-to="${esc(move.toStopId)}" aria-label="Transfer at ${esc(move.atLabel)}"></button>`
+  const ticks = movesGroupedByMinute(moves).map(([minute, group]) => {
+    const top = (minute - spine.rangeStart) * TIMELINE_PX_PER_MIN
+    const on = highlight && (highlight.atMinute === minute || group.some((move) => move.id === highlight.moveId))
+    const color = colors.get(group[0].id) || MOVE_COLORS[0]
+    const froms = [...new Set(group.map((move) => move.fromStopId))].join(',')
+    const tos = [...new Set(group.map((move) => move.toStopId))].join(',')
+    const label = group[0].atLabel || clockLabel(formatMinutes(minute))
+    return `<button type="button" class="plan-tick ${on ? 'is-on' : ''}" style="top:${top}px;${moveColorStyle(color)}" data-act="focus-move" data-move="${esc(group[0].id)}" data-at="${minute}" data-from="${esc(group[0].fromStopId)}" data-to="${esc(group[0].toStopId)}" data-froms="${esc(froms)}" data-tos="${esc(tos)}" aria-label="Transfer at ${esc(label)}"></button>`
   }).join('')
+  const boardHeight = height + TIMELINE_SCROLL_PAD
   return `<div class="plan-timeline-scroll">
-      <div class="plan-timeline" style="--timeline-height:${height}px;--timeline-cols:${cols};--timeline-col-width:${TIMELINE_COL_WIDTH}px">
+      <div class="plan-timeline" style="--timeline-height:${boardHeight}px;--timeline-cols:${cols};--timeline-col-width:${TIMELINE_COL_WIDTH}px">
         <div class="plan-spine" aria-hidden="false">${marks}${ticks}</div>
         <div class="plan-columns">${columns}</div>
       </div>
@@ -810,10 +833,21 @@ function timelineCard(stop, rangeStart, assigning, highlight, colors = new Map()
   const top = (start - rangeStart) * TIMELINE_PX_PER_MIN
   const height = Math.max(56, (end - start) * TIMELINE_PX_PER_MIN)
   const locked = Boolean(stop.startedAt)
-  const focus = highlight && (highlight.from === stop.id || highlight.to === stop.id)
-  const kicker = stop.isReturn ? 'Return' : stop.status === 'incomplete' ? 'Incomplete' : stop.status === 'partial' ? 'Partly done' : stop.status
+  const focus = highlight && (
+    highlight.from === stop.id
+    || highlight.to === stop.id
+    || (highlight.fromIds || []).includes(stop.id)
+    || (highlight.toIds || []).includes(stop.id)
+  )
+  const kicker = stop.isReturn
+    ? 'Return'
+    : stop.status === 'incomplete'
+      ? 'Incomplete'
+      : stop.status === 'partial'
+        ? 'Partly done'
+        : ''
   const crewCount = (stop.crew || []).length
-  const contentGuess = 64 + crewCount * 42 + (stop.bylawWarning ? 28 : 0) + (assigning ? 22 : 0)
+  const contentGuess = 64 + crewCount * 42 + (stop.bylawWarning ? 28 : 0) + (assigning ? 22 : 0) + (kicker ? 18 : 0)
   const clipped = contentGuess > height + 8
   const expand = clipped || isExpanded
     ? `<button type="button" class="tl-expand" data-act="toggle-card-expand" data-id="${esc(stop.id)}" aria-expanded="${isExpanded ? 'true' : 'false'}" aria-label="${isExpanded ? 'Collapse card' : 'Expand card'}">${isExpanded ? '▴' : '▾'}</button>`
@@ -821,7 +855,7 @@ function timelineCard(stop, rangeStart, assigning, highlight, colors = new Map()
   return `<article class="tl-card ${focus ? 'is-focus' : ''}${stop.status === 'incomplete' ? ' is-incomplete' : ''}${isExpanded ? ' is-expanded' : ''}" style="top:${top}px;--card-h:${height}px;height:${isExpanded ? 'auto' : `${height}px`};min-height:${height}px" data-stop="${esc(stop.id)}">
       <div class="tl-card-main">
         <div class="tl-card-body">
-          <p class="kicker">${esc(kicker)}</p>
+          ${kicker ? `<p class="kicker">${esc(kicker)}</p>` : ''}
           <h2><a href="#/stop/${stop.id}">${esc(stop.siteName)}</a></h2>
           <p class="muted">${esc(clockLabel(stop.windowStart))}–${esc(clockLabel(stop.windowEnd))}${stop.releaseAt ? ` · leave ${esc(clockLabel(stop.releaseAt))}` : ''}</p>
           ${stop.bylawWarning ? `<p class="banner">${esc(stop.bylawWarning)}</p>` : ''}
@@ -2496,10 +2530,14 @@ const actions = {
     draw()
   },
   'focus-move'(button) {
+    const at = Number(button.dataset.at)
     state.focusMove = {
       moveId: button.dataset.move,
+      atMinute: Number.isFinite(at) ? at : null,
       from: button.dataset.from,
       to: button.dataset.to,
+      fromIds: String(button.dataset.froms || button.dataset.from || '').split(',').filter(Boolean),
+      toIds: String(button.dataset.tos || button.dataset.to || '').split(',').filter(Boolean),
     }
     draw()
   },

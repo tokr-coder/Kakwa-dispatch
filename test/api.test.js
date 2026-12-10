@@ -2171,3 +2171,43 @@ test('dispatcher can edit site start and duration on the plan', async () => {
     await api('/api/sites/site-cedar', { method: 'PATCH', body: cedar })
   }
 })
+
+test('mid-site leave gap-fills the next stacked site when safe', async () => {
+  const api = client()
+  await api('/api/auth/login', { method: 'POST', body: { email: 'dispatcher@kakwa.example', password: 'spruce-day-shift' } })
+  const catalog = await api('/api/catalog')
+  const north = catalog.payload.sites.find((site) => site.id === 'site-northgate')
+  const horizon = catalog.payload.sites.find((site) => site.id === 'site-horizon')
+  try {
+    assert.equal((await api('/api/sites/site-northgate', { method: 'PATCH', body: { ...north, pushMinutes: 120 } })).status, 200)
+    assert.equal((await api('/api/sites/site-horizon', { method: 'PATCH', body: { ...horizon, pushMinutes: 120 } })).status, 200)
+    const date = addDays(today, 81)
+    assert.equal((await api('/api/plan/start', { method: 'POST', body: { date, workflow: 'pushing', start: '05:00' } })).status, 200)
+    const first = await api('/api/stops', { method: 'POST', body: {
+      date, workflow: 'pushing', siteId: 'site-northgate', operatorIds: ['op-1'],
+    } })
+    assert.equal(first.status, 200, first.payload.error)
+    assert.equal(first.payload.stop.windowEnd, '07:00')
+    const side = await api('/api/stops', { method: 'POST', body: {
+      date, workflow: 'pushing', siteId: 'site-horizon', operatorIds: ['op-3'],
+    } })
+    assert.equal(side.status, 200, side.payload.error)
+    const pinned = await api(`/api/stops/${side.payload.stop.id}`, { method: 'PATCH', body: {
+      windowStart: '07:00', windowEnd: '09:00', baseMinutes: 120,
+    } })
+    assert.equal(pinned.status, 200, pinned.payload.error)
+    assert.equal(pinned.payload.stop.windowStart, '07:00')
+    const moved = await api(`/api/stops/${first.payload.stop.id}/move-crew`, { method: 'POST', body: {
+      operatorId: 'op-1', at: '06:00', toStopId: side.payload.stop.id,
+    } })
+    assert.equal(moved.status, 200, moved.payload.error)
+    const shortened = moved.payload.stops.find((stop) => stop.id === first.payload.stop.id)
+    const follower = moved.payload.stops.find((stop) => stop.id === side.payload.stop.id)
+    assert.equal(shortened.windowEnd, '06:00')
+    assert.equal(shortened.status, 'incomplete')
+    assert.equal(follower.windowStart, '06:00')
+  } finally {
+    await api('/api/sites/site-northgate', { method: 'PATCH', body: north })
+    await api('/api/sites/site-horizon', { method: 'PATCH', body: horizon })
+  }
+})

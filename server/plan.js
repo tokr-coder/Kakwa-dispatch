@@ -445,6 +445,49 @@ function retimeWorkflow(db, dayId, workflow) {
   })
 }
 
+function tryBumpStopTo(db, dayId, workflow, stopId, newStart) {
+  const stop = mustStop(db, stopId)
+  if (stop.started_at || !(stop.window_start > newStart)) return false
+  const duration = stop.window_end - stop.window_start
+  if (!(duration > 0)) return false
+  const releaseOffset = stop.release_at == null ? null : stop.release_at - stop.window_start
+  const snap = {
+    start: stop.window_start,
+    end: stop.window_end,
+    release: stop.release_at,
+    fixed: stop.fixed_start,
+  }
+  const newEnd = newStart + duration
+  let newRelease = releaseOffset == null ? null : newStart + releaseOffset
+  if (newRelease != null && (newRelease <= newStart || newRelease > newEnd)) newRelease = null
+  db.prepare('UPDATE stops SET window_start = ?, window_end = ?, release_at = ?, fixed_start = NULL WHERE id = ?')
+    .run(newStart, newEnd, newRelease, stop.id)
+  const blocked = operatorConflictsForStop(db, stop.id).length
+    || conflictMessage(db, dayId, workflow)
+    || machineConflictMessage(db, dayId)
+  if (blocked) {
+    db.prepare('UPDATE stops SET window_start = ?, window_end = ?, release_at = ?, fixed_start = ? WHERE id = ?')
+      .run(snap.start, snap.end, snap.release, snap.fixed, stop.id)
+    return false
+  }
+  return true
+}
+
+/** After a stop shortens, pull following stacked sites up only when that creates no conflicts. */
+function fillGapsAfterShorten(db, dayId, workflow, shortenedId, previousEnd) {
+  const shortened = db.prepare('SELECT * FROM stops WHERE id = ?').get(shortenedId)
+  if (!shortened || previousEnd == null) return
+  if (!(shortened.window_end < previousEnd)) return
+  const followers = stopsFor(db, dayId, workflow).filter((stop) => {
+    if (stop.id === shortenedId || stop.started_at) return false
+    return stop.window_start >= shortened.window_end && stop.window_start <= previousEnd
+  })
+  followers.sort((a, b) => a.window_start - b.window_start || a.sort_order - b.sort_order)
+  for (const stop of followers) {
+    tryBumpStopTo(db, dayId, workflow, stop.id, shortened.window_end)
+  }
+}
+
 function crewFor(db, stopId) {
   return db.prepare(`SELECT crew.*, operators.label AS operator_label, operators.experience, operators.notify_job_edges,
       machines.code AS machine_code, machines.type AS machine_type
@@ -1365,6 +1408,7 @@ export async function scheduleMove(db, stopId, input) {
   const seat = crewFor(db, stop.id).find((item) => item.operator_id === input.operatorId)
   if (!seat) throw new HttpError(400, 'That operator is not on this stop.')
   let notice = ''
+  const previousEnd = stop.window_end
   db.exec('BEGIN')
   try {
     if (input.cancel) {
@@ -1401,6 +1445,7 @@ export async function scheduleMove(db, stopId, input) {
       if (input.toStopId) recalcStopAfterCrewChange(db, input.toStopId, when, { stepDuration })
     }
     retimeWorkflow(db, stop.day_id, stop.workflow)
+    if (!input.cancel) fillGapsAfterShorten(db, stop.day_id, stop.workflow, stop.id, previousEnd)
     syncIncompleteStatus(db, stop.id)
     if (!input.cancel && input.toStopId) syncIncompleteStatus(db, input.toStopId)
     const message = conflictMessage(db, stop.day_id, stop.workflow)
