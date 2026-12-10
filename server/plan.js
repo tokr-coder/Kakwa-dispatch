@@ -774,8 +774,6 @@ export function updateStop(db, id, input) {
   let travel = existing.travel_minutes
   let load = existing.load_minutes
   let unload = existing.unload_minutes
-  let fromSiteId = null
-  let duration = knownDuration(existing.workflow, site)
   if (workflow.id === 'hauling') {
     travel = Number(input.travelMinutes)
     load = Number(input.loadMinutes)
@@ -783,28 +781,31 @@ export function updateStop(db, id, input) {
     if (![travel, load, unload].every((value) => Number.isFinite(value) && value >= 0)) {
       throw new HttpError(400, 'Enter the travel time and the load and unload buffers.')
     }
-    duration = knownDuration(workflow.id, site, { load, travel, unload })
   }
+  const submittedStart = parseTime(input.windowStart)
   const submittedEnd = parseTime(input.windowEnd)
   const starters = crewFor(db, existing.id).filter((seat) => seat.join_at == null)
   const crewCount = Math.max(1, starters.length || 1)
-  let base = duration
+  const start = submittedStart != null ? submittedStart : existing.window_start
+  let base = knownDuration(workflow.id, site, { load, travel, unload })
+  let wall = scaledWallMinutes(base, crewCount)
   if (submittedEnd != null) {
-    if (submittedEnd <= existing.window_start) throw new HttpError(400, 'The end time has to be after the start.')
-    const wall = submittedEnd - existing.window_start
+    if (submittedEnd <= start) throw new HttpError(400, 'The end time has to be after the start.')
+    wall = submittedEnd - start
     base = wall * crewCount
-    duration = wall
-  } else {
-    duration = scaledWallMinutes(base, crewCount)
   }
-  if (duration <= 0) throw new HttpError(400, 'The end time has to be after the start.')
+  if (wall <= 0 || base <= 0) throw new HttpError(400, 'The end time has to be after the start.')
   const releaseAt = input.releaseAt ? parseTime(input.releaseAt) : null
   if (input.releaseAt && releaseAt == null) throw new HttpError(400, 'Enter the leave time as HH:MM.')
+  const pinStart = submittedStart != null || submittedEnd != null || existing.fixed_start != null
+  const fixedStart = pinStart ? start : null
   db.exec('BEGIN')
   try {
-    db.prepare(`UPDATE stops SET from_site_id = ?, window_end = ?, release_at = ?, base_minutes = ?, travel_minutes = ?, load_minutes = ?, unload_minutes = ? WHERE id = ?`).run(
-      fromSiteId, existing.window_start + duration, releaseAt, base, travel, load, unload, existing.id,
+    db.prepare(`UPDATE stops SET from_site_id = ?, window_start = ?, window_end = ?, release_at = ?, base_minutes = ?, fixed_start = ?, travel_minutes = ?, load_minutes = ?, unload_minutes = ? WHERE id = ?`).run(
+      null, start, start + wall, releaseAt, base, fixedStart, travel, load, unload, existing.id,
     )
+    const first = stopsFor(db, day.id, existing.workflow)[0]
+    if (first?.id === existing.id) writePlanStart(db, day.id, existing.workflow, start)
     ensurePlanStart(db, day.id, existing.workflow)
     retimeWorkflow(db, day.id, existing.workflow)
     applyTeamCrew(db, day.id, existing.workflow)
@@ -953,8 +954,8 @@ export function moveStop(db, stopId, direction) {
   db.exec('BEGIN')
   try {
     ensurePlanStart(db, stop.day_id, stop.workflow)
-    db.prepare('UPDATE stops SET sort_order = ? WHERE id = ?').run(other.sort_order, stop.id)
-    db.prepare('UPDATE stops SET sort_order = ? WHERE id = ?').run(stop.sort_order, other.id)
+    db.prepare('UPDATE stops SET sort_order = ?, fixed_start = NULL WHERE id = ?').run(other.sort_order, stop.id)
+    db.prepare('UPDATE stops SET sort_order = ?, fixed_start = NULL WHERE id = ?').run(stop.sort_order, other.id)
     retimeWorkflow(db, stop.day_id, stop.workflow)
     rememberTeamCrew(db, stop.day_id, stop.workflow)
     applyTeamCrew(db, stop.day_id, stop.workflow)
@@ -964,8 +965,8 @@ export function moveStop(db, stopId, direction) {
   } catch (error) {
     db.exec('ROLLBACK')
     for (const item of snapshot) {
-      db.prepare('UPDATE stops SET window_start = ?, window_end = ?, release_at = ?, sort_order = ? WHERE id = ?').run(
-        item.window_start, item.window_end, item.release_at, item.sort_order, item.id,
+      db.prepare('UPDATE stops SET window_start = ?, window_end = ?, release_at = ?, sort_order = ?, fixed_start = ? WHERE id = ?').run(
+        item.window_start, item.window_end, item.release_at, item.sort_order, item.fixed_start ?? null, item.id,
       )
     }
     if (startSnapshot == null) db.prepare('DELETE FROM plan_starts WHERE day_id = ? AND workflow = ?').run(stop.day_id, stop.workflow)

@@ -130,6 +130,7 @@ const SCHEMA = [
   window_end INT NOT NULL,
   release_at INT,
   base_minutes INT,
+  fixed_start INT,
   status VARCHAR(32) NOT NULL,
   hold_reason TEXT,
   released_start INT,
@@ -330,6 +331,9 @@ function migrate(db) {
   }
   if (stopColumns.length && !stopColumns.includes('base_minutes')) {
     db.exec('ALTER TABLE stops ADD COLUMN base_minutes INT NULL')
+  }
+  if (stopColumns.length && !stopColumns.includes('fixed_start')) {
+    db.exec('ALTER TABLE stops ADD COLUMN fixed_start INT NULL')
   }
   for (const column of ['return_of VARCHAR(64)', 'outcome VARCHAR(16)', 'started_at VARCHAR(40)', 'ended_at VARCHAR(40)']) {
     const name = column.split(' ')[0]

@@ -998,11 +998,12 @@ async function planningStop(stop, plan) {
         <input type="hidden" name="siteId" value="${stop.siteId}">
         <input type="hidden" name="workflow" value="${stop.workflow}">
         <p class="kicker">This step</p>
-        <p>Start ${esc(clockLabel(stop.windowStart))}</p>
-        <input type="hidden" name="planStart" data-plan="start" value="${esc(form.planStart || stop.windowStart)}">
+        <label class="field"><span>Start</span><input name="planStart" type="time" data-plan="start" required value="${esc(form.planStart || stop.windowStart)}"></label>
         <label class="field"><span>End</span><input name="planEnd" type="time" data-plan="end" required value="${esc(form.planEnd || stop.windowEnd)}"></label>
         <label class="field"><span>Duration on timeline (minutes)</span><input name="planMinutes" type="number" min="1" step="1" data-plan="duration" required value="${esc(form.planMinutes || wall)}"></label>
-        <p class="muted">${crewCount} operator${crewCount === 1 ? '' : 's'} · one-operator base ${esc(stop.baseMinutes || scaledWallMinutes(wall, 1) * crewCount)} min</p>
+        <p class="muted">${crewCount} operator${crewCount === 1 ? '' : 's'} · one-operator base ${esc(stop.baseMinutes || Number(form.planMinutes || wall) * crewCount)} min</p>
+        <input type="hidden" name="crewCount" value="${crewCount}">
+        <input type="hidden" name="workflowKey" value="${esc(stop.workflow)}">
         ${returnControl(stop)}
         ${stop.workflow === 'hauling' ? `<label class="field"><span>Load buffer, minutes</span><input name="loadMinutes" type="number" min="0" required value="${esc(form.loadMinutes)}"></label>
           <label class="field"><span>Travel, minutes</span><input name="travelMinutes" type="number" min="0" required value="${esc(form.travelMinutes)}"></label>
@@ -1071,8 +1072,8 @@ async function wizardView(workflow, step) {
       machineCursor: 0,
     }
   }
-  if (!state.catalog.settings.machineAssignment && step === 'machine') {
-    go(`#/wizard/${workflow}/confirm`)
+  if (step === 'machine' || step === 'confirm') {
+    go(`#/wizard/${workflow}/operators`)
     return ''
   }
   if (workflow === 'hauling' && (step === 'from' || step === 'to')) {
@@ -1083,8 +1084,6 @@ async function wizardView(workflow, step) {
   if (step === 'window') return windowStep()
   if (step === 'times') return haulTimes()
   if (step === 'operators') return operatorStep(workflow)
-  if (step === 'machine') return machineStep(workflow)
-  if (step === 'confirm') return confirmStep(workflow)
   return screen({ title: 'Plan', back: `#/plan/${workflow}`, body: '' })
 }
 
@@ -1183,7 +1182,7 @@ async function operatorStep(workflow) {
         ${person.where && person.state === 'free' ? `<span class="muted">Also at ${esc(person.where)}</span>` : ''}
       </button>`
       }).join('')}</div>
-      <button class="primary" type="button" data-act="operators-next" ${draft.operatorIds.length ? '' : 'disabled'}>Continue</button>`,
+      <button class="primary" type="button" data-act="save-stop" ${draft.operatorIds.length ? '' : 'disabled'}>Add to Plan</button>`,
   })
 }
 
@@ -1523,6 +1522,38 @@ function syncPlanWindow(input) {
     if (!Number.isFinite(span) || span < 0) return
     end.value = formatMinutes(startMin + span)
   }
+  const workflow = form.querySelector('[name="workflowKey"]')?.value
+    || form.querySelector('[name="workflow"]')?.value
+  const crewCount = Math.max(1, Number(form.querySelector('[name="crewCount"]')?.value) || 1)
+  const siteField = {
+    pushing: form.querySelector('[name="pushMinutes"]'),
+    sanding: form.querySelector('[name="sandMinutes"]'),
+    hauling: form.querySelector('[name="haulMinutes"]'),
+  }[workflow]
+  if (siteField && duration.value !== '') {
+    const wall = Number(duration.value)
+    if (Number.isFinite(wall) && wall > 0) siteField.value = String(wall * crewCount)
+  }
+  captureForm()
+}
+
+function syncSiteBaseToPlan(input) {
+  const form = input.form
+  if (!form) return
+  const workflow = form.querySelector('[name="workflowKey"]')?.value
+    || form.querySelector('[name="workflow"]')?.value
+  if (!workflow || input.dataset.siteBase !== workflow) return
+  const start = form.querySelector('[data-plan="start"]')
+  const duration = form.querySelector('[data-plan="duration"]')
+  const end = form.querySelector('[data-plan="end"]')
+  if (!start || !duration || !end) return
+  const base = Number(input.value)
+  const crewCount = Math.max(1, Number(form.querySelector('[name="crewCount"]')?.value) || 1)
+  if (!Number.isFinite(base) || base <= 0) return
+  const wall = scaledWallMinutes(base, crewCount)
+  duration.value = String(wall)
+  const startMin = minutesOf(start.value)
+  if (Number.isFinite(startMin)) end.value = formatMinutes(startMin + wall)
   captureForm()
 }
 
@@ -1563,9 +1594,9 @@ function siteDetailFields(form, units, names) {
     <label class="field"><span>Phone</span><input name="phone" type="tel" inputmode="tel" autocomplete="tel" value="${esc(form.phone || '')}"></label>
     <label class="field"><span>Usual start</span><input name="${names.start}" type="time" data-window="start" value="${esc(form[names.start] || '05:00')}"></label>
     <label class="field"><span>End By</span><input name="${names.end}" type="time" data-window="end" value="${esc(form[names.end] || '')}"></label>
-    <label class="field"><span>Pushing duration (minutes)</span><input name="pushMinutes" type="number" min="1" step="1" value="${esc(form.pushMinutes ?? '')}"></label>
-    <label class="field"><span>Hauling duration (minutes)</span><input name="haulMinutes" type="number" min="1" step="1" value="${esc(form.haulMinutes ?? '')}"></label>
-    <label class="field"><span>Sanding duration (minutes)</span><input name="sandMinutes" type="number" min="1" step="1" value="${esc(form.sandMinutes ?? '')}"></label>
+    <label class="field"><span>Pushing duration (minutes)</span><input name="pushMinutes" type="number" min="1" step="1" data-site-base="pushing" value="${esc(form.pushMinutes ?? '')}"></label>
+    <label class="field"><span>Hauling duration (minutes)</span><input name="haulMinutes" type="number" min="1" step="1" data-site-base="hauling" value="${esc(form.haulMinutes ?? '')}"></label>
+    <label class="field"><span>Sanding duration (minutes)</span><input name="sandMinutes" type="number" min="1" step="1" data-site-base="sanding" value="${esc(form.sandMinutes ?? '')}"></label>
     <label class="field"><span>Noise bylaw earliest</span><input name="bylawEarliest" type="time" value="${esc(form.bylawEarliest || '')}"></label>
     <label class="field"><span>Area (${esc(areaUnit)})</span><input name="area" type="number" step="0.01" value="${esc(form.area ?? '')}"></label>
     ${showSand
@@ -2372,8 +2403,7 @@ const actions = {
     draw()
   },
   'operators-next'() {
-    state.draft.machineCursor = 0
-    go(`#/wizard/${state.draft.workflow}/${state.catalog.settings.machineAssignment ? 'machine' : 'confirm'}`)
+    return actions['save-stop']()
   },
   'pick-machine'(button) {
     const operatorId = state.draft.operatorIds[state.draft.machineCursor || 0]
@@ -2381,13 +2411,7 @@ const actions = {
     draw()
   },
   'machine-next'() {
-    const cursor = (state.draft.machineCursor || 0) + 1
-    if (cursor < state.draft.operatorIds.length) {
-      state.draft.machineCursor = cursor
-      draw()
-      return
-    }
-    go(`#/wizard/${state.draft.workflow}/confirm`)
+    return actions['save-stop']()
   },
   async 'save-stop'() {
     const draft = state.draft
@@ -2395,7 +2419,7 @@ const actions = {
     if (result.status !== 200) return fail(result.payload.error)
     state.draft = { workflow: draft.workflow, operatorIds: [...draft.operatorIds], machines: {}, travelMinutes: draft.travelMinutes, loadMinutes: draft.loadMinutes, unloadMinutes: draft.unloadMinutes, releaseAt: '', machineCursor: 0 }
     state.plan = null
-    go(`#/wizard/${draft.workflow}/site`, result.payload.warning || 'Added to the plan.')
+    go(`#/plan/${draft.workflow}`, result.payload.warning || 'Added to the plan.')
   },
   async 'decide-shift'(button) {
     const input = document.querySelector('form [name="snow"]')
@@ -2840,6 +2864,7 @@ document.addEventListener('input', (event) => {
     return
   }
   if (input.dataset.plan) syncPlanWindow(input)
+  if (input.dataset.siteBase) syncSiteBaseToPlan(input)
   if (!input.dataset.window) return
   syncWindow(input)
 })
@@ -2859,6 +2884,7 @@ document.addEventListener('change', (event) => {
     return
   }
   if (input.dataset.plan) syncPlanWindow(input)
+  if (input.dataset.siteBase) syncSiteBaseToPlan(input)
   if (input.dataset.window) syncWindow(input)
   if (input.dataset.act === 'plan-start') {
     actions['plan-start'](input)

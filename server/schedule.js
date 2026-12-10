@@ -112,25 +112,30 @@ export function placeStopWindow(db, stop, {
   const seats = db.prepare('SELECT * FROM crew WHERE stop_id = ? ORDER BY sort_order').all(stop.id)
   const starters = starterSeats(seats)
   const starterIds = starters.map((seat) => seat.operator_id)
-  let start = planStart
-  if (start == null) start = stop.window_start
-  for (const operatorId of starterIds) {
-    const busy = operatorBusyUntil(db, stop.day_id, stop.workflow, operatorId, {
-      beforeSort: stop.sort_order,
-      ignoreStopId: stop.id,
-      stopsFor,
-      presence,
-    })
-    if (busy != null) start = Math.max(start, busy)
-  }
-  for (const seat of starters) {
-    const busy = machineBusyUntil(db, stop.day_id, stop.workflow, seat.machine_id, {
-      beforeSort: stop.sort_order,
-      ignoreStopId: stop.id,
-      stopsFor,
-      presence,
-    })
-    if (busy != null) start = Math.max(start, busy)
+  let start
+  if (stop.fixed_start != null) {
+    start = stop.fixed_start
+  } else {
+    start = planStart
+    if (start == null) start = stop.window_start
+    for (const operatorId of starterIds) {
+      const busy = operatorBusyUntil(db, stop.day_id, stop.workflow, operatorId, {
+        beforeSort: stop.sort_order,
+        ignoreStopId: stop.id,
+        stopsFor,
+        presence,
+      })
+      if (busy != null) start = Math.max(start, busy)
+    }
+    for (const seat of starters) {
+      const busy = machineBusyUntil(db, stop.day_id, stop.workflow, seat.machine_id, {
+        beforeSort: stop.sort_order,
+        ignoreStopId: stop.id,
+        stopsFor,
+        presence,
+      })
+      if (busy != null) start = Math.max(start, busy)
+    }
   }
   const base = stop.base_minutes != null && stop.base_minutes > 0
     ? stop.base_minutes
