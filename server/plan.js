@@ -564,8 +564,12 @@ export function pairingWarning(db, operatorIds) {
 
 export function choices(db, { date, shift, workflow, windowStart, windowEnd, releaseAt, ignoreStopId }) {
   const start = parseTime(windowStart)
-  const end = parseTime(windowEnd)
-  if (start == null || end == null || end <= start) throw new HttpError(400, 'Enter a start and an end.')
+  let end = parseTime(windowEnd)
+  // Only missing times are invalid here. Overnight wraps and equal clocks from crew
+  // scaling must not block operator picking — createStop retimes from crew anyway.
+  if (start == null || end == null) throw new HttpError(400, 'Enter a start and an end.')
+  if (end < start) end += 24 * 60
+  if (end <= start) end = start + 1
   const release = parseTime(releaseAt)
   const day = findDay(db, date, shift)
   const stops = day ? stopsFor(db, day.id).filter((stop) => stop.id !== ignoreStopId) : []

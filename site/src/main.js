@@ -705,26 +705,48 @@ function planDuration(workflow, site, buffers) {
   const named = Number({ pushing: site?.pushMinutes, sanding: site?.sandMinutes, hauling: site?.haulMinutes }[workflow])
   if (Number.isFinite(named) && named > 0) return named
   if (workflow === 'hauling' && buffers) {
-    const total = Number(buffers.load) + Number(buffers.travel) + Number(buffers.unload)
+    const total = Number(buffers.loadMinutes ?? buffers.load) + Number(buffers.travelMinutes ?? buffers.travel) + Number(buffers.unloadMinutes ?? buffers.unload)
     if (Number.isFinite(total) && total > 0) return total
   }
-  return durationBetween(site?.windowStart, site?.windowEnd) || 120
+  const span = durationBetween(site?.windowStart, site?.windowEnd)
+  if (Number.isFinite(span) && span > 0) return span
+  return 120
 }
 
-function previewPlacement(workflow, duration, site, operatorIds = []) {
-  const ids = operatorIds.length ? operatorIds : (state.draft?.operatorIds || [])
+function previewPlacement(workflow, duration, site, operatorIds) {
+  const ids = Array.isArray(operatorIds) ? operatorIds : (state.draft?.operatorIds || [])
   const stops = (state.plan?.stops || []).filter((stop) => stop.workflow === workflow)
   let startMin = minutesOf(state.plan?.starts?.[workflow] || '')
   if (!Number.isFinite(startMin)) startMin = minutesOf(site?.windowStart || '')
   if (!Number.isFinite(startMin)) startMin = 5 * 60
-  for (const stop of stops) {
-    const crew = stop.crew || []
-    const shared = !ids.length || crew.some((seat) => ids.includes(seat.operatorId))
-    if (!shared) continue
-    const end = minutesOf(stop.releaseAt || stop.windowEnd)
-    if (Number.isFinite(end)) startMin = Math.max(startMin, end)
+  // Only chain after stops that share selected crew. An empty selection stays at plan/site start
+  // so toggling operators never invents a zero-length or backwards window.
+  if (ids.length) {
+    for (const stop of stops) {
+      const crew = stop.crew || []
+      if (!crew.some((seat) => ids.includes(seat.operatorId))) continue
+      // Prefer absolute minutes when present so overnight ends chain correctly.
+      const end = Number.isFinite(stop.windowEndMinute) && !stop.releaseAt
+        ? stop.windowEndMinute
+        : minutesOf(stop.releaseAt || stop.windowEnd)
+      if (Number.isFinite(end)) startMin = Math.max(startMin, end)
+    }
   }
-  return { start: formatMinutes(startMin), end: formatMinutes(startMin + duration) }
+  const wall = Math.max(1, Number(duration) || 1)
+  const endMin = startMin + wall
+  return { start: formatMinutes(startMin), end: formatMinutes(endMin), startMin, endMin, wall }
+}
+
+function refreshDraftPlacement() {
+  const draft = state.draft
+  if (!draft?.workflow || !draft.siteId) return null
+  const site = siteById(draft.siteId)
+  const base = planDuration(draft.workflow, site, draft)
+  const wall = Math.max(1, scaledWallMinutes(base, Math.max(1, draft.operatorIds?.length || 1)))
+  const placed = previewPlacement(draft.workflow, wall, site, draft.operatorIds || [])
+  draft.windowStart = placed.start
+  draft.windowEnd = placed.end
+  return placed
 }
 
 function previousSiteCrew(workflow, plan) {
@@ -1230,8 +1252,8 @@ function haulTimes() {
   const site = siteById(draft.siteId)
   const duration = planDuration('hauling', site, draft)
   const count = Math.max(1, draft.operatorIds?.length || 1)
-  const wall = scaledWallMinutes(Number.isFinite(duration) ? duration : 0, count)
-  const placed = previewPlacement('hauling', wall, site)
+  const wall = Math.max(1, scaledWallMinutes(Number.isFinite(duration) ? duration : 0, count))
+  const placed = previewPlacement('hauling', wall, site, draft.operatorIds || [])
   return screen({
     kicker: 'Haul',
     title: 'Times and buffers',
@@ -1247,19 +1269,54 @@ function haulTimes() {
   })
 }
 
-async function operatorStep(workflow) {
-  const draft = state.draft
+async function loadOperatorChoices(workflow, draft) {
   const site = siteById(draft.siteId)
   const base = planDuration(workflow, site, draft)
-  const wall = scaledWallMinutes(base, Math.max(1, draft.operatorIds.length || 1))
-  if (!draft.windowStart || !draft.windowEnd) {
-    const placed = previewPlacement(workflow, wall, site)
-    draft.windowStart = placed.start
-    draft.windowEnd = placed.end
+  const wall = Math.max(1, scaledWallMinutes(base, Math.max(1, draft.operatorIds?.length || 1)))
+  refreshDraftPlacement()
+  const query = shiftQuery(
+    `/api/choices?date=${encodeURIComponent(state.date)}&workflow=${encodeURIComponent(workflow)}&start=${encodeURIComponent(draft.windowStart || '')}&end=${encodeURIComponent(draft.windowEnd || '')}&release=${encodeURIComponent(draft.releaseAt || '')}`,
+  )
+  let result = await api(query)
+  if (result.status !== 200) {
+    // Operator toggles must not dead-end the wizard on a bad/transient window.
+    let startMin = minutesOf(state.plan?.starts?.[workflow] || '')
+    if (!Number.isFinite(startMin)) startMin = minutesOf(site?.windowStart || '')
+    if (!Number.isFinite(startMin)) startMin = 5 * 60
+    draft.windowStart = formatMinutes(startMin)
+    draft.windowEnd = formatMinutes(startMin + wall)
+    draft.releaseAt = ''
+    result = await api(shiftQuery(
+      `/api/choices?date=${encodeURIComponent(state.date)}&workflow=${encodeURIComponent(workflow)}&start=${encodeURIComponent(draft.windowStart)}&end=${encodeURIComponent(draft.windowEnd)}&release=`,
+    ))
   }
-  const result = await api(shiftQuery(`/api/choices?date=${state.date}&workflow=${workflow}&start=${draft.windowStart}&end=${draft.windowEnd}&release=${draft.releaseAt || ''}`))
-  if (result.status !== 200) return screen({ title: 'Operators', back: `#/plan/${workflow}`, body: `<p class="banner">${esc(result.payload.error)}</p>` })
+  return { result, site, wall }
+}
+
+async function operatorStep(workflow) {
+  const draft = state.draft
+  const { result, site, wall } = await loadOperatorChoices(workflow, draft)
+  if (result.status !== 200) {
+    state.error = result.payload.error || 'Enter a start and an end.'
+    const people = state.choices?.operators || state.catalog?.operators || []
+    return screen({
+      kicker: 'Operators',
+      title: 'Who works this site?',
+      lede: 'Defaults to the previous site’s operators. Timeline height scales with crew size.',
+      back: `#/wizard/${workflow}/site`,
+      body: `${state.error ? `<p class="banner">${esc(state.error)}</p>` : ''}
+        <div class="stack">${people.map((person) => {
+          const id = person.id
+          const label = person.label || person.name || id
+          return `<button type="button" class="tap ${draft.operatorIds.includes(id) ? 'is-on' : ''}" data-act="toggle-operator" data-id="${id}" data-name="${esc(label)}">
+          <span class="tap-title">${esc(label)}</span>
+        </button>`
+        }).join('')}</div>
+        <button class="primary" type="button" data-act="save-stop" ${draft.operatorIds.length ? '' : 'disabled'}>Add to Plan</button>`,
+    })
+  }
   state.choices = result.payload
+  state.error = ''
   const taken = new Set(result.payload.operators.filter((person) => person.state === 'taken').map((person) => person.id))
   state.draft.operatorIds = state.draft.operatorIds.filter((id) => !taken.has(id))
   return screen({
@@ -1597,7 +1654,9 @@ function durationBetween(start, end) {
   const to = minutesOf(end)
   if (!Number.isFinite(from) || !Number.isFinite(to)) return ''
   let span = to - from
-  if (span <= 0) span += 24 * 60
+  // Equal times are empty, not a full day. Only a negative span wraps overnight.
+  if (span < 0) span += 24 * 60
+  if (span <= 0) return ''
   return span
 }
 
@@ -2564,14 +2623,9 @@ const actions = {
   'toggle-operator'(button) {
     if (button.dataset.plan) return fail(`${button.dataset.name} is already on ${button.dataset.plan}.`)
     const id = button.dataset.id
-    const list = state.draft.operatorIds
+    const list = state.draft.operatorIds || []
     state.draft.operatorIds = list.includes(id) ? list.filter((item) => item !== id) : [...list, id]
-    const site = siteById(state.draft.siteId)
-    const base = planDuration(state.draft.workflow, site, state.draft)
-    const wall = scaledWallMinutes(base, Math.max(1, state.draft.operatorIds.length || 1))
-    const placed = previewPlacement(state.draft.workflow, wall, site, state.draft.operatorIds)
-    state.draft.windowStart = placed.start
-    state.draft.windowEnd = placed.end
+    refreshDraftPlacement()
     draw()
   },
   'operators-next'() {

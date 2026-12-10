@@ -877,6 +877,42 @@ test('choosing crew refuses an operator already on another plan at the same time
   assert.equal(night.status, 200, night.payload.error)
 })
 
+test('choices keeps operator picking usable across overnight and equal windows', async () => {
+  const api = client()
+  await api('/api/auth/login', { method: 'POST', body: { email: 'dispatcher@kakwa.example', password: 'spruce-day-shift' } })
+  const date = addDays(today, 71)
+  const missing = await api(`/api/choices?date=${date}&workflow=pushing&start=&end=`)
+  assert.equal(missing.status, 400)
+  assert.match(missing.payload.error, /Enter a start and an end/)
+  const overnight = await api(`/api/choices?date=${date}&workflow=pushing&start=23:30&end=00:30`)
+  assert.equal(overnight.status, 200, overnight.payload.error)
+  assert.ok(overnight.payload.operators.length)
+  const equal = await api(`/api/choices?date=${date}&workflow=pushing&start=05:00&end=05:00`)
+  assert.equal(equal.status, 200, equal.payload.error)
+  assert.ok(equal.payload.operators.length)
+})
+
+test('toggling down to a free concurrent operator still loads choices', async () => {
+  const api = client()
+  await api('/api/auth/login', { method: 'POST', body: { email: 'dispatcher@kakwa.example', password: 'spruce-day-shift' } })
+  const date = addDays(today, 72)
+  assert.equal((await api('/api/plan/start', { method: 'POST', body: { date, workflow: 'pushing', start: '05:00' } })).status, 200)
+  const first = await api('/api/stops', {
+    method: 'POST',
+    body: { date, workflow: 'pushing', siteId: 'site-northgate', windowStart: '05:00', windowEnd: '07:00', operatorIds: ['op-1', 'op-2'] },
+  })
+  assert.equal(first.status, 200, first.payload.error)
+  // Same window the client sends after deselecting the previous crew and keeping a free third.
+  const free = await api(`/api/choices?date=${date}&workflow=pushing&start=05:00&end=07:00`)
+  assert.equal(free.status, 200, free.payload.error)
+  const op3 = free.payload.operators.find((item) => item.id === 'op-3')
+  assert.equal(op3.state, 'free')
+  const chained = await api(`/api/choices?date=${date}&workflow=pushing&start=07:00&end=08:00`)
+  assert.equal(chained.status, 200, chained.payload.error)
+  const coming = chained.payload.operators.find((item) => item.id === 'op-1')
+  assert.ok(coming.state === 'free' || coming.state === 'coming')
+})
+
 test('a go is one get-ready message, and a bylaw hold names the site', async () => {
   const api = client()
   await api('/api/auth/login', { method: 'POST', body: { email: 'dispatcher@kakwa.example', password: 'spruce-day-shift' } })
