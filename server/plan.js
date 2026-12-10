@@ -520,18 +520,23 @@ function ensureMoveWhenFinished(db, dayId, workflow, fromStop, toStop, operatorI
 }
 
 /**
- * Wall end if leaves that sat at/after the previous end were not holding the clock open.
- * Late planned leaves must not prevent detecting that crew added work finished earlier.
+ * Work-done wall end for a stop. Leave events after the work would finish are ignored so a
+ * planned Leave-at cannot keep the calculated end stuck once crew shortens the site.
  */
-function naturalEndAfterShorten(db, stop, previousEnd) {
+function naturalEndAfterShorten(db, stop, previousEnd = null) {
   const seats = crewFor(db, stop.id)
   const starters = starterSeats(seats)
   const base = stop.base_minutes != null && stop.base_minutes > 0
     ? stop.base_minutes
     : stepDuration(db, stop)
   const start = stop.window_start
-  const events = crewEvents(seats, start).filter((event) => !(event.delta < 0 && event.at >= previousEnd))
-  return wallEndFromEvents(base, start, Math.max(1, starters.length || 1), events)
+  const events = crewEvents(seats, start)
+  // First pass: end with all events (mid-slice completion ignores trailing leaves).
+  const withLeaves = wallEndFromEvents(base, start, Math.max(1, starters.length || 1), events)
+  // Also drop leaves at/after previousEnd or after the work-done end so pull-up can run.
+  const cutoff = previousEnd == null ? withLeaves : Math.min(previousEnd, withLeaves)
+  const trimmed = events.filter((event) => !(event.delta < 0 && event.at >= cutoff))
+  return wallEndFromEvents(base, start, Math.max(1, starters.length || 1), trimmed)
 }
 
 /**
@@ -558,9 +563,9 @@ function afterStopShortened(db, dayId, workflow, shortenedId, previousEnd) {
   const destIds = new Set()
   for (const move of movesFor(db, dayId, workflow)) {
     if (move.from_stop_id !== shortenedId) continue
-    // Early leave still before the new end stays put; leave at/after old end or past new end pulls up.
+    // Early leave still before the new work-done end stays; leave at/after old end or past new end pulls up.
     const stayEarly = move.at_minute < previousEnd && move.at_minute <= newEnd
-    if (!stayEarly) {
+    if (!stayEarly || move.at_minute > newEnd) {
       if (move.at_minute !== newEnd) {
         db.prepare('UPDATE crew_moves SET at_minute = ? WHERE id = ?').run(newEnd, move.id)
       }
@@ -1571,14 +1576,28 @@ export async function scheduleMove(db, stopId, input) {
   if (!seat) throw new HttpError(400, 'That operator is not on this stop.')
   let notice = ''
   const previousEnd = stop.window_end
+  const existingMove = db.prepare(
+    'SELECT * FROM crew_moves WHERE from_stop_id = ? AND operator_id = ?',
+  ).get(stop.id, seat.operator_id)
   db.exec('BEGIN')
   try {
+    let canceledToStopId = null
     if (input.cancel) {
-      const existing = db.prepare(
-        'SELECT id FROM crew_moves WHERE from_stop_id = ? AND operator_id = ?',
-      ).get(stop.id, seat.operator_id)
-      if (!existing) throw new HttpError(400, 'That move is not on this site.')
-      db.prepare('DELETE FROM crew_moves WHERE id = ?').run(existing.id)
+      if (!existingMove) throw new HttpError(400, 'That move is not on this site.')
+      canceledToStopId = existingMove.to_stop_id
+      db.prepare('DELETE FROM crew_moves WHERE id = ?').run(existingMove.id)
+      // Join-at-dest-start becomes a starter seat; remove them from dest so cancel is not a conflict.
+      if (canceledToStopId) {
+        const destSeats = crewFor(db, canceledToStopId)
+          .filter((row) => row.operator_id !== seat.operator_id)
+          .map((row) => ({
+            operatorId: row.operator_id,
+            machineId: row.machine_id,
+            joinAt: row.join_at,
+            releaseAt: row.release_at,
+          }))
+        writeStopCrew(db, canceledToStopId, destSeats)
+      }
       notice = 'The site move is canceled.'
     } else {
       const when = parseMoveTime(input.at)
@@ -1588,7 +1607,9 @@ export async function scheduleMove(db, stopId, input) {
       }
       if (toStop.id === stop.id) throw new HttpError(400, 'Pick a different site.')
       if (workBegun(toStop)) throw new HttpError(400, 'Work has already begun on that site.')
-      if (!(stop.window_start < when && when <= stop.window_end)) {
+      // Allow retiming an existing leave at the current end even when wall end equals that leave.
+      const latest = Math.max(stop.window_end, existingMove?.at_minute ?? stop.window_end)
+      if (!(stop.window_start < when && when <= latest)) {
         throw new HttpError(400, 'Pick a time during this site, or at its end.')
       }
       db.prepare('DELETE FROM crew_moves WHERE day_id = ? AND workflow = ? AND operator_id = ? AND from_stop_id = ?').run(
@@ -1610,6 +1631,7 @@ export async function scheduleMove(db, stopId, input) {
     if (!input.cancel) afterStopShortened(db, stop.day_id, stop.workflow, stop.id, previousEnd)
     syncIncompleteStatus(db, stop.id)
     if (!input.cancel && input.toStopId) syncIncompleteStatus(db, input.toStopId)
+    if (canceledToStopId) syncIncompleteStatus(db, canceledToStopId)
     const message = conflictMessage(db, stop.day_id, stop.workflow)
     if (message) throw new HttpError(400, message)
     db.exec('COMMIT')

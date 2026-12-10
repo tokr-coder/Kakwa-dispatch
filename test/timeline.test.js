@@ -29,6 +29,8 @@ test('wall end walks join and leave events', () => {
   assert.equal(wallEndFromEvents(120, 300, 2, []), 360)
   assert.equal(wallEndFromEvents(120, 300, 2, [{ at: 330, delta: -1 }]), 390)
   assert.equal(wallEndFromEvents(120, 300, 1, [{ at: 360, delta: 1 }]), 390)
+  // Leave after work is done must not pin the wall open (2 ops finish at 360; leave at 390 ignored).
+  assert.equal(wallEndFromEvents(120, 300, 2, [{ at: 390, delta: -1 }]), 360)
 })
 
 test('overlap columns pack concurrent stops', () => {

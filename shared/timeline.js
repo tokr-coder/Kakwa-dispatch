@@ -55,10 +55,14 @@ export function wallEndFromEvents(baseMinutes, startMinute, initialCount, events
       continue
     }
     const slice = event.at - t
-    remaining -= slice * count
+    const capacity = slice * count
+    // Finish mid-slice when work is done — a later Leave-at must not pin the wall open.
+    if (remaining <= capacity) {
+      return t + Math.max(1, Math.ceil(remaining / count))
+    }
+    remaining -= capacity
     t = event.at
     count = Math.max(0, count + event.delta)
-    if (remaining <= 0) return t
   }
   if (remaining <= 0) return t
   if (count <= 0) return t

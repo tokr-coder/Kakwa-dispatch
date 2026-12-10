@@ -2336,6 +2336,105 @@ test('shortened stop pulls leave and destination, with move-when-finished for ot
   }
 })
 
+test('leave before old end does not pin wall when crew shortens past that leave', async () => {
+  const api = client()
+  await api('/api/auth/login', { method: 'POST', body: { email: 'dispatcher@kakwa.example', password: 'spruce-day-shift' } })
+  const catalog = await api('/api/catalog')
+  const north = catalog.payload.sites.find((site) => site.id === 'site-northgate')
+  const horizon = catalog.payload.sites.find((site) => site.id === 'site-horizon')
+  try {
+    assert.equal((await api('/api/sites/site-northgate', { method: 'PATCH', body: { ...north, pushMinutes: 360 } })).status, 200)
+    assert.equal((await api('/api/sites/site-horizon', { method: 'PATCH', body: { ...horizon, pushMinutes: 60 } })).status, 200)
+    const date = addDays(today, 84)
+    assert.equal((await api('/api/plan/start', { method: 'POST', body: { date, workflow: 'pushing', start: '12:00' } })).status, 200)
+    const clinic = await api('/api/stops', { method: 'POST', body: {
+      date, workflow: 'pushing', siteId: 'site-northgate', operatorIds: ['op-1', 'op-2'],
+    } })
+    assert.equal(clinic.status, 200, clinic.payload.error)
+    assert.equal(clinic.payload.stop.windowEnd, '15:00')
+    const dest = await api('/api/stops', { method: 'POST', body: {
+      date, workflow: 'pushing', siteId: 'site-horizon', operatorIds: ['op-3'],
+    } })
+    assert.equal(dest.status, 200, dest.payload.error)
+    // Leave mid-window (14:30), still before the 2-op end — adding crew should finish before that leave.
+    const moved = await api(`/api/stops/${clinic.payload.stop.id}/move-crew`, { method: 'POST', body: {
+      operatorId: 'op-1', at: '14:30', toStopId: dest.payload.stop.id,
+    } })
+    assert.equal(moved.status, 200, moved.payload.error)
+    assert.equal(moved.payload.moves[0].at, '14:30')
+    const before = moved.payload.stops.find((stop) => stop.id === clinic.payload.stop.id)
+    // Mid-leave 2→1 extends remaining work past the leave clock.
+    assert.equal(before.windowEnd, '15:30')
+    const added = await api(`/api/stops/${clinic.payload.stop.id}/add-crew`, {
+      method: 'POST', body: { operatorId: 'op-4' },
+    })
+    assert.equal(added.status, 200, added.payload.error)
+    const shortened = added.payload.stops.find((stop) => stop.id === clinic.payload.stop.id)
+    const pulled = added.payload.moves.find((move) => move.fromStopId === clinic.payload.stop.id && move.operatorId === 'op-1')
+    assert.equal(shortened.baseMinutes, 360)
+    // 3 starters finish at 14:00 — leave at 14:30 must not keep the wall open; pull leave up.
+    assert.equal(shortened.windowEnd, '14:00')
+    assert.ok(pulled)
+    assert.equal(pulled.at, '14:00')
+  } finally {
+    await api('/api/sites/site-northgate', { method: 'PATCH', body: north })
+    await api('/api/sites/site-horizon', { method: 'PATCH', body: horizon })
+  }
+})
+
+test('cancel move removes destination join without conflict and leave can be retimed', async () => {
+  const api = client()
+  await api('/api/auth/login', { method: 'POST', body: { email: 'dispatcher@kakwa.example', password: 'spruce-day-shift' } })
+  const catalog = await api('/api/catalog')
+  const north = catalog.payload.sites.find((site) => site.id === 'site-northgate')
+  const horizon = catalog.payload.sites.find((site) => site.id === 'site-horizon')
+  try {
+    assert.equal((await api('/api/sites/site-northgate', { method: 'PATCH', body: { ...north, pushMinutes: 120 } })).status, 200)
+    assert.equal((await api('/api/sites/site-horizon', { method: 'PATCH', body: { ...horizon, pushMinutes: 120 } })).status, 200)
+    const date = addDays(today, 85)
+    assert.equal((await api('/api/plan/start', { method: 'POST', body: { date, workflow: 'pushing', start: '05:00' } })).status, 200)
+    const cedar = await api('/api/stops', { method: 'POST', body: {
+      date, workflow: 'pushing', siteId: 'site-northgate', operatorIds: ['op-1', 'op-2'],
+    } })
+    assert.equal(cedar.status, 200, cedar.payload.error)
+    assert.equal(cedar.payload.stop.windowEnd, '06:00')
+    const lake = await api('/api/stops', { method: 'POST', body: {
+      date, workflow: 'pushing', siteId: 'site-horizon', operatorIds: ['op-3'],
+    } })
+    assert.equal(lake.status, 200, lake.payload.error)
+    const pinned = await api(`/api/stops/${lake.payload.stop.id}`, { method: 'PATCH', body: {
+      windowStart: '06:00', baseMinutes: 120,
+    } })
+    assert.equal(pinned.status, 200, pinned.payload.error)
+    // Leave at end → join becomes a starter on destination (joinAt null when dest starts at leave).
+    const moved = await api(`/api/stops/${cedar.payload.stop.id}/move-crew`, { method: 'POST', body: {
+      operatorId: 'op-2', at: '06:00', toStopId: lake.payload.stop.id,
+    } })
+    assert.equal(moved.status, 200, moved.payload.error)
+    assert.equal(moved.payload.moves.length, 1)
+    // Retime leave earlier within the origin window.
+    const retimed = await api(`/api/stops/${cedar.payload.stop.id}/move-crew`, { method: 'POST', body: {
+      operatorId: 'op-2', at: '05:45', toStopId: lake.payload.stop.id,
+    } })
+    assert.equal(retimed.status, 200, retimed.payload.error)
+    assert.equal(retimed.payload.moves[0].at, '05:45')
+    // Cancel must drop leave + dest join without treating dest presence as a hard conflict.
+    const canceled = await api(`/api/stops/${cedar.payload.stop.id}/move-crew`, { method: 'POST', body: {
+      operatorId: 'op-2', cancel: true,
+    } })
+    assert.equal(canceled.status, 200, canceled.payload.error)
+    assert.equal(canceled.payload.moves.length, 0)
+    const origin = canceled.payload.stops.find((stop) => stop.id === cedar.payload.stop.id)
+    const dest = canceled.payload.stops.find((stop) => stop.id === lake.payload.stop.id)
+    assert.ok(origin.crew.some((seat) => seat.operatorId === 'op-2'))
+    assert.ok(!dest.crew.some((seat) => seat.operatorId === 'op-2'))
+    assert.equal(origin.windowEnd, '06:00')
+  } finally {
+    await api('/api/sites/site-northgate', { method: 'PATCH', body: north })
+    await api('/api/sites/site-horizon', { method: 'PATCH', body: horizon })
+  }
+})
+
 test('mid-site leave gap-fills the next stacked site when safe', async () => {
   const api = client()
   await api('/api/auth/login', { method: 'POST', body: { email: 'dispatcher@kakwa.example', password: 'spruce-day-shift' } })
