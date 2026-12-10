@@ -784,10 +784,12 @@ export function updateStop(db, id, input) {
   }
   const submittedStart = parseTime(input.windowStart)
   const submittedEnd = parseTime(input.windowEnd)
+  const submittedBase = input.baseMinutes == null || input.baseMinutes === '' ? null : Number(input.baseMinutes)
   const starters = crewFor(db, existing.id).filter((seat) => seat.join_at == null)
   const crewCount = Math.max(1, starters.length || 1)
   const start = submittedStart != null ? submittedStart : existing.window_start
   let base = knownDuration(workflow.id, site, { load, travel, unload })
+  if (Number.isFinite(submittedBase) && submittedBase > 0) base = Math.round(submittedBase)
   let wall = scaledWallMinutes(base, crewCount)
   if (submittedEnd != null) {
     if (submittedEnd <= start) throw new HttpError(400, 'The end time has to be after the start.')
@@ -797,7 +799,7 @@ export function updateStop(db, id, input) {
   if (wall <= 0 || base <= 0) throw new HttpError(400, 'The end time has to be after the start.')
   const releaseAt = input.releaseAt ? parseTime(input.releaseAt) : null
   if (input.releaseAt && releaseAt == null) throw new HttpError(400, 'Enter the leave time as HH:MM.')
-  const pinStart = submittedStart != null || submittedEnd != null || existing.fixed_start != null
+  const pinStart = submittedStart != null || submittedEnd != null || submittedBase != null || existing.fixed_start != null
   const fixedStart = pinStart ? start : null
   db.exec('BEGIN')
   try {
@@ -2703,6 +2705,66 @@ function linkedClientId(db, input, id) {
   return null
 }
 
+function refreshPlanStopsForSite(db, siteId) {
+  const site = db.prepare('SELECT * FROM sites WHERE id = ?').get(siteId)
+  if (!site) return
+  const stops = db.prepare(`SELECT stops.* FROM stops
+    WHERE stops.site_id = ? AND (stops.started_at IS NULL OR stops.started_at = '')`).all(siteId)
+  const touched = new Map()
+  for (const stop of stops) {
+    if (stop.return_of) continue
+    const base = knownDuration(stop.workflow, site, {
+      load: stop.load_minutes,
+      travel: stop.travel_minutes,
+      unload: stop.unload_minutes,
+    })
+    if (!(base > 0)) continue
+    db.prepare('UPDATE stops SET base_minutes = ? WHERE id = ?').run(base, stop.id)
+    touched.set(`${stop.day_id}:${stop.workflow}`, { dayId: stop.day_id, workflow: stop.workflow })
+  }
+  for (const item of touched.values()) {
+    ensurePlanStart(db, item.dayId, item.workflow)
+    retimeWorkflow(db, item.dayId, item.workflow)
+    applyTeamCrew(db, item.dayId, item.workflow)
+  }
+}
+
+export function removeStopOperator(db, stopId, operatorId) {
+  const stop = mustStop(db, stopId)
+  const day = db.prepare('SELECT * FROM days WHERE id = ?').get(stop.day_id)
+  if (workBegun(stop)) throw new HttpError(400, 'Work has already begun on that site.')
+  const seats = crewFor(db, stop.id)
+  if (!seats.some((seat) => seat.operator_id === operatorId)) {
+    throw new HttpError(400, 'That operator is not on this site.')
+  }
+  const remaining = seats.filter((seat) => seat.operator_id !== operatorId)
+  if (!remaining.some((seat) => seat.join_at == null)) {
+    throw new HttpError(400, 'Keep at least one operator on the site.')
+  }
+  db.exec('BEGIN')
+  try {
+    db.prepare('DELETE FROM crew_moves WHERE operator_id = ? AND (from_stop_id = ? OR to_stop_id = ?)').run(
+      operatorId, stop.id, stop.id,
+    )
+    writeStopCrew(db, stop.id, remaining.map((seat) => ({
+      operatorId: seat.operator_id,
+      machineId: seat.machine_id,
+      joinAt: seat.join_at,
+      releaseAt: seat.release_at,
+    })))
+    ensurePlanStart(db, day.id, stop.workflow)
+    applyTeamCrew(db, day.id, stop.workflow)
+    retimeWorkflow(db, day.id, stop.workflow)
+    const message = conflictMessage(db, day.id, stop.workflow)
+    if (message) throw new HttpError(400, message)
+    db.exec('COMMIT')
+  } catch (error) {
+    db.exec('ROLLBACK')
+    throw error
+  }
+  return getPlan(db, day.work_date, day.shift)
+}
+
 export function saveSite(db, input, id) {
   const settings = getSettings(db)
   if (!input.name?.trim()) throw new HttpError(400, 'Enter the site name.')
@@ -2713,9 +2775,15 @@ export function saveSite(db, input, id) {
   const area = input.area === '' || input.area == null ? null : fromDisplay('area', Number(input.area), settings.units)
   const sand = input.defaultSand === '' || input.defaultSand == null ? null : fromDisplay('sand', Number(input.defaultSand), settings.units)
   const existing = id ? db.prepare('SELECT * FROM sites WHERE id = ?').get(id) : null
+  const windowStart = Object.prototype.hasOwnProperty.call(input, 'windowStart')
+    ? parseTime(input.windowStart)
+    : (existing?.window_start ?? null)
+  const windowEnd = Object.prototype.hasOwnProperty.call(input, 'windowEnd')
+    ? parseTime(input.windowEnd)
+    : (existing?.window_end ?? null)
   const values = [
     clientId, input.name.trim(), input.address || '', input.phone || '', input.pushTag, input.sandTag, input.haulTag,
-    parseTime(input.windowStart), parseTime(input.windowEnd),
+    windowStart, windowEnd,
     durationField(input.pushMinutes, existing?.push_minutes),
     durationField(input.sandMinutes, existing?.sand_minutes),
     durationField(input.haulMinutes, existing?.haul_minutes),
@@ -2724,6 +2792,7 @@ export function saveSite(db, input, id) {
   ]
   if (id) {
     db.prepare(`UPDATE sites SET client_id = ?, name = ?, address = ?, phone = ?, push_tag = ?, sand_tag = ?, haul_tag = ?, window_start = ?, window_end = ?, push_minutes = ?, sand_minutes = ?, haul_minutes = ?, bylaw_earliest = ?, hazards = ?, area_sqft = ?, notes = ?, default_sand_yards = ? WHERE id = ?`).run(...values, id)
+    refreshPlanStopsForSite(db, id)
     return publicSite(db, db.prepare('SELECT * FROM sites WHERE id = ?').get(id))
   }
   const siteId = randomUUID()

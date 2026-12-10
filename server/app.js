@@ -71,6 +71,7 @@ import {
   stopVisit,
   switchSite,
   updateStop,
+  removeStopOperator,
 } from './plan.js'
 import { zonedDate } from './time.js'
 
@@ -211,6 +212,8 @@ async function route(db, method, url, body, user, token, secure = false) {
   if (method === 'POST' && stopRelease) return { body: await scheduleSwitch(db, stopRelease[1], body) }
   const stopMoveCrew = path.match(/^\/api\/stops\/([^/]+)\/move-crew$/)
   if (method === 'POST' && stopMoveCrew) return { body: await scheduleMove(db, stopMoveCrew[1], body) }
+  const stopRemoveCrew = path.match(/^\/api\/stops\/([^/]+)\/remove-crew$/)
+  if (method === 'POST' && stopRemoveCrew) return { body: removeStopOperator(db, stopRemoveCrew[1], body.operatorId) }
   const stopReturn = path.match(/^\/api\/stops\/([^/]+)\/return$/)
   if (method === 'POST' && stopReturn) return { body: scheduleReturn(db, stopReturn[1]) }
   const stopNote = path.match(/^\/api\/stops\/([^/]+)\/note$/)

@@ -859,8 +859,8 @@ function moveDialog(plan, workflow) {
   const stops = (plan.stops || []).filter((stop) => stop.workflow === workflow)
   return `<dialog class="copy-dialog move-dialog">
       <form class="stack" data-form="schedule-move">
-        <p class="kicker">Move to site</p>
-        <p class="switch-who">Pick when they leave and which site they join.</p>
+        <p class="kicker">Operator Edit</p>
+        <p class="switch-who">Move them to another site, or remove them from this one.</p>
         <label class="field"><span>Leave at</span><input name="at" type="time" required></label>
         <label class="field"><span>Join site</span>
           <select name="toStopId" required>
@@ -868,6 +868,7 @@ function moveDialog(plan, workflow) {
           </select>
         </label>
         <button class="primary" type="submit">Schedule the move</button>
+        <button class="back" type="button" data-act="remove-operator">Remove from this site</button>
         <button class="back" type="button" data-act="cancel-move" hidden>Cancel the move</button>
         <button class="back" type="button" data-act="close-move">Close</button>
       </form>
@@ -899,7 +900,7 @@ function crewList(crew, assigning, stop, canSwitch) {
         ? `→ ${seat.operatorLabel}`
         : seat.operatorLabel
     return `<li>
-    <div class="crew-line"><strong class="${seat.leaving ? 'is-leave' : seat.joining ? 'is-join' : ''}">${esc(chip)}</strong>${canSwitch && stop && !seat.hideSwitch ? `<button type="button" class="crew-switch" data-act="open-operator-move" data-stop="${esc(stop.id)}" data-operator="${esc(seat.operatorId)}" data-name="${esc(seat.operatorLabel)}" data-at="${esc(seat.releaseAt || stop.windowEnd || '')}" data-to="${esc(seat.moveToStopId || '')}" data-move="${esc(seat.moveId || '')}">${seat.releaseLabel ? `Move at ${esc(seat.releaseLabel)}` : 'Move'}</button>` : ''}</div>
+    <div class="crew-line"><strong class="${seat.leaving ? 'is-leave' : seat.joining ? 'is-join' : ''}">${esc(chip)}</strong>${canSwitch && stop && !seat.hideSwitch ? `<button type="button" class="crew-switch" data-act="open-operator-move" data-stop="${esc(stop.id)}" data-operator="${esc(seat.operatorId)}" data-name="${esc(seat.operatorLabel)}" data-at="${esc(seat.releaseAt || stop.windowEnd || '')}" data-to="${esc(seat.moveToStopId || '')}" data-move="${esc(seat.moveId || '')}">${seat.releaseLabel ? `Edit · ${esc(seat.releaseLabel)}` : 'Edit'}</button>` : ''}</div>
     ${assigning ? `<span>${esc(seat.machineCode || 'No machine')}</span>` : ''}
   </li>`
   }).join('')}</ul>`
@@ -945,6 +946,9 @@ async function stopDetail(id) {
 async function planningStop(stop, plan) {
   const catalog = await ensureCatalog()
   const site = catalog.sites.find((item) => item.id === stop.siteId)
+  const crewCount = Math.max(1, (stop.crew || []).filter((seat) => !seat.joining).length || 1)
+  const baseMinutes = stop.baseMinutes || durationBetween(stop.windowStart, stop.windowEnd) * crewCount
+  const wallMinutes = scaledWallMinutes(baseMinutes, crewCount)
   if (state.editorKey !== `plan:${stop.id}`) {
     state.editorKey = `plan:${stop.id}`
     state.form = {
@@ -952,11 +956,10 @@ async function planningStop(stop, plan) {
       name: site?.name || stop.siteName,
       address: site?.address || '',
       phone: site?.phone || '',
-      usualStart: site?.windowStart || '05:00',
-      usualEnd: site?.windowEnd || '07:00',
-      pushMinutes: site?.pushMinutes ?? '',
-      sandMinutes: site?.sandMinutes ?? '',
-      haulMinutes: site?.haulMinutes ?? '',
+      usualEnd: site?.windowEnd || '',
+      pushHours: hoursFromMinutes(site?.pushMinutes ?? baseMinutes),
+      sandHours: hoursFromMinutes(site?.sandMinutes),
+      haulHours: hoursFromMinutes(site?.haulMinutes),
       bylawEarliest: site?.bylawEarliest || '',
       area: site?.area ?? '',
       defaultSand: site?.defaultSand ?? '',
@@ -967,7 +970,7 @@ async function planningStop(stop, plan) {
       haulTag: site?.haulTag || 'off',
       planStart: stop.windowStart,
       planEnd: stop.windowEnd,
-      planMinutes: durationBetween(stop.windowStart, stop.windowEnd),
+      planHours: hoursFromMinutes(baseMinutes),
       planRelease: stop.releaseAt || '',
       fromSiteId: stop.fromSiteId || '',
       travelMinutes: stop.travelMinutes ?? 20,
@@ -985,8 +988,10 @@ async function planningStop(stop, plan) {
   const index = siblings.findIndex((item) => item.id === stop.id)
   const prevLocked = index > 0 && siblings[index - 1].startedAt
   const nextLocked = index >= 0 && index < siblings.length - 1 && siblings[index + 1].startedAt
-  const wall = durationBetween(stop.windowStart, form.planEnd || stop.windowEnd)
-  const crewCount = Math.max(1, (stop.crew || []).filter((seat) => !seat.joining).length || 1)
+  const baseHours = form.planHours || hoursFromMinutes(baseMinutes)
+  const wallHours = hoursFromMinutes(
+    scaledWallMinutes(minutesFromHours(baseHours) || baseMinutes, crewCount) || wallMinutes,
+  )
   return screen({
     kicker: 'Planning',
     title: stop.siteName,
@@ -1000,8 +1005,8 @@ async function planningStop(stop, plan) {
         <p class="kicker">This step</p>
         <label class="field"><span>Start</span><input name="planStart" type="time" data-plan="start" required value="${esc(form.planStart || stop.windowStart)}"></label>
         <label class="field"><span>End</span><input name="planEnd" type="time" data-plan="end" required value="${esc(form.planEnd || stop.windowEnd)}"></label>
-        <label class="field"><span>Duration on timeline (minutes)</span><input name="planMinutes" type="number" min="1" step="1" data-plan="duration" required value="${esc(form.planMinutes || wall)}"></label>
-        <p class="muted">${crewCount} operator${crewCount === 1 ? '' : 's'} · one-operator base ${esc(stop.baseMinutes || Number(form.planMinutes || wall) * crewCount)} min</p>
+        <label class="field"><span>Duration, single operator, hours</span><input name="planHours" type="number" min="0.25" step="0.25" data-plan="duration" required value="${esc(baseHours)}"></label>
+        <p class="muted" data-plan-helper>${crewCount} operator${crewCount === 1 ? '' : 's'} · timeline duration ${esc(formatHoursLabel(wallHours))}</p>
         <input type="hidden" name="crewCount" value="${crewCount}">
         <input type="hidden" name="workflowKey" value="${esc(stop.workflow)}">
         ${returnControl(stop)}
@@ -1013,13 +1018,13 @@ async function planningStop(stop, plan) {
           <button type="button" aria-label="Move down" data-act="move-stop" data-id="${stop.id}" data-direction="1" ${index === siblings.length - 1 || nextLocked ? 'disabled' : ''}>↓</button>
         </div></div>
         ${crewList(stop.crew, plan.settings.machineAssignment, stop, !stop.startedAt)}
-        ${moveDialog(plan, stop.workflow)}
         <label class="field"><span>Crew note</span><textarea name="note">${esc(form.note)}</textarea></label>
         <p class="kicker">Site</p>
-        ${siteDetailFields(form, catalog.settings.units, { start: 'usualStart', end: 'usualEnd' })}
+        ${siteDetailFields(form, catalog.settings.units, { end: 'usualEnd' })}
         <button class="back" type="button" data-act="remove-stop" data-id="${stop.id}" data-workflow="${stop.workflow}">Remove from the plan</button>
         <button class="primary" type="submit">Save plan stop</button>
-      </form>`,
+      </form>
+      ${moveDialog(plan, stop.workflow)}`,
   })
 }
 
@@ -1502,6 +1507,31 @@ function durationBetween(start, end) {
   return span
 }
 
+function hoursFromMinutes(minutes) {
+  const value = Number(minutes)
+  if (!Number.isFinite(value) || value <= 0) return ''
+  return String(Math.round((value / 60) * 100) / 100)
+}
+
+function minutesFromHours(hours) {
+  const value = Number(hours)
+  if (!Number.isFinite(value) || value <= 0) return null
+  return Math.max(1, Math.round(value * 60))
+}
+
+function formatHoursLabel(hours) {
+  const value = Number(hours)
+  if (!Number.isFinite(value) || value <= 0) return '0h'
+  const rounded = Math.round(value * 100) / 100
+  return `${rounded}h`
+}
+
+function updatePlanHelper(form, wallMinutes, crewCount) {
+  const helper = form.querySelector('[data-plan-helper]')
+  if (!helper) return
+  helper.textContent = `${crewCount} operator${crewCount === 1 ? '' : 's'} · timeline duration ${formatHoursLabel(hoursFromMinutes(wallMinutes))}`
+}
+
 function syncPlanWindow(input) {
   const form = input.form
   if (!form) return
@@ -1511,29 +1541,29 @@ function syncPlanWindow(input) {
   if (!start || !duration || !end) return
   const startMin = minutesOf(start.value)
   if (!Number.isFinite(startMin)) return
+  const crewCount = Math.max(1, Number(form.querySelector('[name="crewCount"]')?.value) || 1)
+  let baseMinutes = minutesFromHours(duration.value)
   if (input.dataset.plan === 'end') {
     const endMin = minutesOf(end.value)
     if (!Number.isFinite(endMin)) return
-    let span = endMin - startMin
-    if (span <= 0) span += 24 * 60
-    duration.value = String(span)
-  } else if (duration.value !== '') {
-    const span = Number(duration.value)
-    if (!Number.isFinite(span) || span < 0) return
-    end.value = formatMinutes(startMin + span)
+    let wall = endMin - startMin
+    if (wall <= 0) wall += 24 * 60
+    baseMinutes = wall * crewCount
+    duration.value = hoursFromMinutes(baseMinutes)
+  } else if (baseMinutes != null) {
+    const wall = scaledWallMinutes(baseMinutes, crewCount)
+    end.value = formatMinutes(startMin + wall)
   }
+  const wallMinutes = durationBetween(start.value, end.value) || scaledWallMinutes(baseMinutes || 0, crewCount)
+  updatePlanHelper(form, wallMinutes, crewCount)
   const workflow = form.querySelector('[name="workflowKey"]')?.value
     || form.querySelector('[name="workflow"]')?.value
-  const crewCount = Math.max(1, Number(form.querySelector('[name="crewCount"]')?.value) || 1)
   const siteField = {
-    pushing: form.querySelector('[name="pushMinutes"]'),
-    sanding: form.querySelector('[name="sandMinutes"]'),
-    hauling: form.querySelector('[name="haulMinutes"]'),
+    pushing: form.querySelector('[name="pushHours"]'),
+    sanding: form.querySelector('[name="sandHours"]'),
+    hauling: form.querySelector('[name="haulHours"]'),
   }[workflow]
-  if (siteField && duration.value !== '') {
-    const wall = Number(duration.value)
-    if (Number.isFinite(wall) && wall > 0) siteField.value = String(wall * crewCount)
-  }
+  if (siteField && duration.value !== '') siteField.value = duration.value
   captureForm()
 }
 
@@ -1547,13 +1577,14 @@ function syncSiteBaseToPlan(input) {
   const duration = form.querySelector('[data-plan="duration"]')
   const end = form.querySelector('[data-plan="end"]')
   if (!start || !duration || !end) return
-  const base = Number(input.value)
+  const baseMinutes = minutesFromHours(input.value)
   const crewCount = Math.max(1, Number(form.querySelector('[name="crewCount"]')?.value) || 1)
-  if (!Number.isFinite(base) || base <= 0) return
-  const wall = scaledWallMinutes(base, crewCount)
-  duration.value = String(wall)
+  if (baseMinutes == null) return
+  duration.value = hoursFromMinutes(baseMinutes)
+  const wall = scaledWallMinutes(baseMinutes, crewCount)
   const startMin = minutesOf(start.value)
   if (Number.isFinite(startMin)) end.value = formatMinutes(startMin + wall)
+  updatePlanHelper(form, wall, crewCount)
   captureForm()
 }
 
@@ -1585,19 +1616,19 @@ function serviceSelect(name, label, value) {
   return `<label class="field"><span>${esc(label)}</span><select name="${name}" ${name === 'sandTag' ? 'data-key="sandTag"' : ''}>${options.map(([option, text]) => `<option value="${option}" ${value === option ? 'selected' : ''}>${text}</option>`).join('')}</select></label>`
 }
 
-function siteDetailFields(form, units, names) {
+function siteDetailFields(form, units, names = {}) {
   const areaUnit = units === 'metric' ? 'm²' : 'sq ft'
   const sandUnit = units === 'metric' ? 'm³' : 'yards'
   const showSand = form.sandTag === 'automatic' || form.sandTag === 'on_call'
+  const endName = names.end || 'windowEnd'
   return `<label class="field"><span>Name</span><input name="name" required value="${esc(form.name || '')}"></label>
     <label class="field"><span>Address</span><input name="address" value="${esc(form.address || '')}"></label>
     <label class="field"><span>Phone</span><input name="phone" type="tel" inputmode="tel" autocomplete="tel" value="${esc(form.phone || '')}"></label>
-    <label class="field"><span>Usual start</span><input name="${names.start}" type="time" data-window="start" value="${esc(form[names.start] || '05:00')}"></label>
-    <label class="field"><span>End By</span><input name="${names.end}" type="time" data-window="end" value="${esc(form[names.end] || '')}"></label>
-    <label class="field"><span>Pushing duration (minutes)</span><input name="pushMinutes" type="number" min="1" step="1" data-site-base="pushing" value="${esc(form.pushMinutes ?? '')}"></label>
-    <label class="field"><span>Hauling duration (minutes)</span><input name="haulMinutes" type="number" min="1" step="1" data-site-base="hauling" value="${esc(form.haulMinutes ?? '')}"></label>
-    <label class="field"><span>Sanding duration (minutes)</span><input name="sandMinutes" type="number" min="1" step="1" data-site-base="sanding" value="${esc(form.sandMinutes ?? '')}"></label>
-    <label class="field"><span>Noise bylaw earliest</span><input name="bylawEarliest" type="time" value="${esc(form.bylawEarliest || '')}"></label>
+    <label class="field"><span>Earliest allowed start</span><input name="bylawEarliest" type="time" value="${esc(form.bylawEarliest || '')}"></label>
+    <label class="field"><span>End By</span><input name="${endName}" type="time" value="${esc(form[endName] || form.windowEnd || '')}"></label>
+    <label class="field"><span>Pushing duration, hours</span><input name="pushHours" type="number" min="0.25" step="0.25" data-site-base="pushing" value="${esc(form.pushHours ?? hoursFromMinutes(form.pushMinutes))}"></label>
+    <label class="field"><span>Hauling duration, hours</span><input name="haulHours" type="number" min="0.25" step="0.25" data-site-base="hauling" value="${esc(form.haulHours ?? hoursFromMinutes(form.haulMinutes))}"></label>
+    <label class="field"><span>Sanding duration, hours</span><input name="sandHours" type="number" min="0.25" step="0.25" data-site-base="sanding" value="${esc(form.sandHours ?? hoursFromMinutes(form.sandMinutes))}"></label>
     <label class="field"><span>Area (${esc(areaUnit)})</span><input name="area" type="number" step="0.01" value="${esc(form.area ?? '')}"></label>
     ${showSand
       ? `<label class="field"><span>Default sand (${esc(sandUnit)})</span><input name="defaultSand" type="number" step="0.01" value="${esc(form.defaultSand ?? '')}"></label>`
@@ -1616,10 +1647,13 @@ async function siteForm(id) {
     state.editorKey = `site:${id || 'new'}`
     state.form = existing ? {
       ...existing,
+      pushHours: hoursFromMinutes(existing.pushMinutes),
+      sandHours: hoursFromMinutes(existing.sandMinutes),
+      haulHours: hoursFromMinutes(existing.haulMinutes),
     } : {
       pushTag: 'automatic', sandTag: 'automatic', haulTag: 'off',
-      windowStart: '05:00', windowEnd: '07:00',
-      pushMinutes: '', sandMinutes: '', haulMinutes: '',
+      windowEnd: '07:00',
+      pushHours: '', sandHours: '', haulHours: '',
     }
   }
   const form = state.form
@@ -1628,7 +1662,7 @@ async function siteForm(id) {
     title: existing?.name || 'New site',
     back: '#/setup/sites',
     body: `<form class="stack" data-form="save-site">
-        ${siteDetailFields(form, catalog.settings.units, { start: 'windowStart', end: 'windowEnd' })}
+        ${siteDetailFields(form, catalog.settings.units, { end: 'windowEnd' })}
         ${id && form.clientId ? `<button class="back" type="button" data-act="download" data-path="/api/clients/${form.clientId}/export" data-file="client-export.csv">Client export</button>` : ''}
         ${id ? `<button class="back" type="button" data-act="archive" data-kind="sites" data-id="${esc(id)}">Delete site</button>` : ''}
         <button class="primary" type="submit" data-id="${esc(id || '')}">Save Site</button>
@@ -2167,7 +2201,7 @@ const actions = {
     const dialog = document.querySelector('.move-dialog')
     if (!dialog) return
     const who = dialog.querySelector('.switch-who')
-    if (who) who.textContent = `${button.dataset.name} leaves this site and joins another.`
+    if (who) who.textContent = `${button.dataset.name}: move to another site, or remove from this one.`
     const input = dialog.querySelector('[name="at"]')
     if (input) input.value = button.dataset.at || ''
     const select = dialog.querySelector('[name="toStopId"]')
@@ -2192,6 +2226,8 @@ const actions = {
       const chosen = [...select.options].find((option) => option.value === button.dataset.to && !option.hidden)
       const next = chosen || [...select.options].find((option) => !option.hidden)
       if (next) select.value = next.value
+      select.required = ordered.length > 0
+      select.disabled = ordered.length === 0
     }
     const cancel = dialog.querySelector('[data-act="cancel-move"]')
     if (cancel) cancel.hidden = !button.dataset.move
@@ -2210,6 +2246,20 @@ const actions = {
     document.querySelector('.move-dialog')?.close()
     state.plan = result.payload
     state.switchSeat = null
+    draw()
+  },
+  async 'remove-operator'() {
+    const seat = state.switchSeat
+    if (!seat) return
+    const result = await api(`/api/stops/${seat.stopId}/remove-crew`, {
+      method: 'POST',
+      body: { operatorId: seat.operatorId },
+    })
+    if (result.status !== 200) return fail(result.payload.error)
+    document.querySelector('.move-dialog')?.close()
+    state.plan = result.payload
+    state.switchSeat = null
+    state.editorKey = ''
     draw()
   },
   async 'schedule-move'(data) {
@@ -2499,33 +2549,50 @@ const actions = {
     go(`#/setup/operator/${result.payload.id}`, result.payload.initialPassword ? 'Not emailed. The password is on this screen.' : 'Operator saved.')
   },
   async 'save-plan-stop'(data) {
+    const pushMinutes = minutesFromHours(data.pushHours ?? data.planHours)
+    const sandMinutes = minutesFromHours(data.sandHours)
+    const haulMinutes = minutesFromHours(data.haulHours)
+    const workflow = data.workflow || data.workflowKey
+    const crewCount = Math.max(1, Number(data.crewCount) || 1)
+    let baseMinutes = minutesFromHours(data.planHours)
+    if (baseMinutes == null) {
+      const named = { pushing: pushMinutes, sanding: sandMinutes, hauling: haulMinutes }[workflow]
+      baseMinutes = named || durationBetween(data.planStart, data.planEnd) * crewCount
+    }
+    const wallMinutes = scaledWallMinutes(baseMinutes, crewCount)
+    const startMin = minutesOf(data.planStart)
+    const planEnd = data.planEnd || (Number.isFinite(startMin) ? formatMinutes(startMin + wallMinutes) : '')
+    const siteBody = {
+      name: data.name,
+      address: data.address,
+      phone: data.phone,
+      windowEnd: data.usualEnd || data.windowEnd || '',
+      bylawEarliest: data.bylawEarliest,
+      area: data.area,
+      defaultSand: data.defaultSand,
+      hazards: data.hazards,
+      notes: data.notes,
+      pushTag: state.form.pushTag,
+      sandTag: state.form.sandTag,
+      haulTag: state.form.haulTag,
+    }
+    if (pushMinutes != null) siteBody.pushMinutes = pushMinutes
+    if (sandMinutes != null) siteBody.sandMinutes = sandMinutes
+    if (haulMinutes != null) siteBody.haulMinutes = haulMinutes
+    if (workflow === 'pushing') siteBody.pushMinutes = baseMinutes
+    if (workflow === 'sanding') siteBody.sandMinutes = baseMinutes
+    if (workflow === 'hauling') siteBody.haulMinutes = baseMinutes
     const siteResult = await api(`/api/sites/${data.siteId}`, {
       method: 'PATCH',
-      body: {
-        name: data.name,
-        address: data.address,
-        phone: data.phone,
-        windowStart: data.usualStart,
-        windowEnd: data.usualEnd,
-        pushMinutes: data.pushMinutes,
-        sandMinutes: data.sandMinutes,
-        haulMinutes: data.haulMinutes,
-        bylawEarliest: data.bylawEarliest,
-        area: data.area,
-        defaultSand: data.defaultSand,
-        hazards: data.hazards,
-        notes: data.notes,
-        pushTag: state.form.pushTag,
-        sandTag: state.form.sandTag,
-        haulTag: state.form.haulTag,
-      },
+      body: siteBody,
     })
     if (siteResult.status !== 200) return fail(siteResult.payload.error)
     const stopResult = await api(`/api/stops/${data.stopId}`, {
       method: 'PATCH',
       body: {
         windowStart: data.planStart,
-        windowEnd: data.planEnd,
+        windowEnd: planEnd,
+        baseMinutes,
         releaseAt: data.planRelease || '',
         travelMinutes: Number(data.travelMinutes),
         loadMinutes: Number(data.loadMinutes),
@@ -2537,7 +2604,7 @@ const actions = {
     state.catalog = null
     state.plan = null
     state.editorKey = ''
-    go(`#/plan/${data.workflow}`, stopResult.payload.warning || 'Plan stop saved.')
+    go(`#/plan/${workflow}`, stopResult.payload.warning || 'Plan stop saved.')
   },
   'open-crew'() {
     document.querySelector('.crew-dialog')?.showModal()
@@ -2704,12 +2771,33 @@ const actions = {
   },
   async 'save-site'(data) {
     const id = document.querySelector('[data-form="save-site"] button[type="submit"]').dataset.id
+    const body = {
+      name: data.name,
+      address: data.address,
+      phone: data.phone,
+      windowEnd: data.windowEnd || '',
+      bylawEarliest: data.bylawEarliest,
+      area: data.area,
+      defaultSand: data.defaultSand,
+      hazards: data.hazards,
+      notes: data.notes,
+      pushTag: state.form.pushTag,
+      sandTag: state.form.sandTag,
+      haulTag: state.form.haulTag,
+    }
+    const pushMinutes = minutesFromHours(data.pushHours)
+    const sandMinutes = minutesFromHours(data.sandHours)
+    const haulMinutes = minutesFromHours(data.haulHours)
+    if (pushMinutes != null) body.pushMinutes = pushMinutes
+    if (sandMinutes != null) body.sandMinutes = sandMinutes
+    if (haulMinutes != null) body.haulMinutes = haulMinutes
     const result = await api(id ? `/api/sites/${id}` : '/api/sites', {
       method: id ? 'PATCH' : 'POST',
-      body: { ...data, pushTag: state.form.pushTag, sandTag: state.form.sandTag, haulTag: state.form.haulTag },
+      body,
     })
     if (result.status !== 200) return fail(result.payload.error)
     state.catalog = null
+    state.plan = null
     state.editorKey = ''
     go('#/setup/sites', 'Site saved.')
   },

@@ -1835,6 +1835,61 @@ test('timeline scales duration by crew and records site-to-site moves', async ()
   }
 })
 
+test('editing site duration updates stops already on a plan', async () => {
+  const api = client()
+  await api('/api/auth/login', { method: 'POST', body: { email: 'dispatcher@kakwa.example', password: 'spruce-day-shift' } })
+  const catalog = await api('/api/catalog')
+  const north = catalog.payload.sites.find((site) => site.id === 'site-northgate')
+  try {
+    assert.equal((await api('/api/sites/site-northgate', { method: 'PATCH', body: { ...north, pushMinutes: 120 } })).status, 200)
+    const date = addDays(today, 43)
+    assert.equal((await api('/api/plan/start', { method: 'POST', body: { date, workflow: 'pushing', start: '05:00' } })).status, 200)
+    const first = await api('/api/stops', { method: 'POST', body: {
+      date, workflow: 'pushing', siteId: 'site-northgate', operatorIds: ['op-1', 'op-2'],
+    } })
+    assert.equal(first.status, 200, first.payload.error)
+    assert.equal(first.payload.stop.baseMinutes, 120)
+    assert.equal(first.payload.stop.windowEnd, '06:00')
+    const shortened = await api('/api/sites/site-northgate', { method: 'PATCH', body: { ...north, pushMinutes: 60 } })
+    assert.equal(shortened.status, 200, shortened.payload.error)
+    const plan = await api(`/api/plan?date=${date}`)
+    const stop = plan.payload.stops.find((item) => item.id === first.payload.stop.id)
+    assert.equal(stop.baseMinutes, 60)
+    assert.equal(stop.windowStart, '05:00')
+    assert.equal(stop.windowEnd, '05:30')
+  } finally {
+    await api('/api/sites/site-northgate', { method: 'PATCH', body: north })
+  }
+})
+
+test('removing an operator from a stop retimes the wall clock', async () => {
+  const api = client()
+  await api('/api/auth/login', { method: 'POST', body: { email: 'dispatcher@kakwa.example', password: 'spruce-day-shift' } })
+  const catalog = await api('/api/catalog')
+  const north = catalog.payload.sites.find((site) => site.id === 'site-northgate')
+  try {
+    assert.equal((await api('/api/sites/site-northgate', { method: 'PATCH', body: { ...north, pushMinutes: 120 } })).status, 200)
+    const date = addDays(today, 44)
+    assert.equal((await api('/api/plan/start', { method: 'POST', body: { date, workflow: 'pushing', start: '05:00' } })).status, 200)
+    const first = await api('/api/stops', { method: 'POST', body: {
+      date, workflow: 'pushing', siteId: 'site-northgate', operatorIds: ['op-1', 'op-2'],
+    } })
+    assert.equal(first.status, 200, first.payload.error)
+    assert.equal(first.payload.stop.windowEnd, '06:00')
+    const removed = await api(`/api/stops/${first.payload.stop.id}/remove-crew`, {
+      method: 'POST', body: { operatorId: 'op-2' },
+    })
+    assert.equal(removed.status, 200, removed.payload.error)
+    const stop = removed.payload.stops.find((item) => item.id === first.payload.stop.id)
+    assert.equal(stop.crew.length, 1)
+    assert.equal(stop.crew[0].operatorId, 'op-1')
+    assert.equal(stop.baseMinutes, 120)
+    assert.equal(stop.windowEnd, '07:00')
+  } finally {
+    await api('/api/sites/site-northgate', { method: 'PATCH', body: north })
+  }
+})
+
 test('dispatcher can edit site start and duration on the plan', async () => {
   const api = client()
   await api('/api/auth/login', { method: 'POST', body: { email: 'dispatcher@kakwa.example', password: 'spruce-day-shift' } })
