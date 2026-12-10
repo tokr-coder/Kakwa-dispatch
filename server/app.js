@@ -380,7 +380,9 @@ function send(res, status, body) {
 function sendError(res, error) {
   const status = error.status || 500
   if (status === 500) console.error(error)
-  send(res, status, { error: status === 500 ? 'Something went wrong.' : error.message })
+  const body = { error: status === 500 ? 'Something went wrong.' : error.message }
+  if (error.details && typeof error.details === 'object') Object.assign(body, error.details)
+  send(res, status, body)
 }
 
 function serveStatic(pathname, res) {

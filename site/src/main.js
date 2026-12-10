@@ -48,6 +48,7 @@ const state = {
   jobEdgeNotify: 'silent',
   moveTimer: 0,
   pollTimer: 0,
+  planConflict: null,
 }
 
 const screenEl = () => document.querySelector('#screen')
@@ -940,7 +941,43 @@ async function stopDetail(id) {
   const stop = plan.stops.find((item) => item.id === id)
   if (!stop) return screen({ title: 'Missing stop', back: '#/home', body: '' })
   if (stop.startedAt) return operatingStop(stop)
+  if (state.planConflict?.stopId === stop.id) return conflictStop(stop, state.planConflict)
   return planningStop(stop, plan)
+}
+
+function conflictKey(conflict) {
+  return `${conflict.operatorId}:${conflict.otherStopId}`
+}
+
+function conflictStop(stop, conflict) {
+  const rows = conflict.conflicts || []
+  const choices = conflict.choices || {}
+  const body = rows.map((item) => {
+    const key = conflictKey(item)
+    const chosen = choices[key] || ''
+    const moveLabel = item.sameWorkflow
+      ? `Move from ${item.otherSiteName} to this site at ${clockLabel(item.moveAt)}`
+      : `Remove from ${item.otherSiteName} (move only works on the same plan)`
+    return `<fieldset class="conflict-card">
+      <legend>${esc(item.operatorLabel)}</legend>
+      <p class="muted">Busy on ${esc(item.otherSiteName)} (${esc(clockLabel(item.otherWindowStart))}–${esc(clockLabel(item.otherWindowEnd))}) while this site is ${esc(clockLabel(item.currentWindowStart))}–${esc(clockLabel(item.currentWindowEnd))}.</p>
+      <label class="choice"><input type="radio" name="action:${esc(key)}" value="remove-current" ${chosen === 'remove-current' ? 'checked' : ''}> Remove from <strong>this</strong> site (${esc(item.currentSiteName)})</label>
+      <label class="choice"><input type="radio" name="action:${esc(key)}" value="remove-other" ${chosen === 'remove-other' ? 'checked' : ''}> Remove from <strong>${esc(item.otherSiteName)}</strong></label>
+      <label class="choice"><input type="radio" name="action:${esc(key)}" value="move" ${chosen === 'move' ? 'checked' : ''} ${item.sameWorkflow ? '' : 'disabled'}> ${esc(moveLabel)}</label>
+    </fieldset>`
+  }).join('')
+  return screen({
+    kicker: 'Busy operators',
+    title: stop.siteName,
+    lede: 'Choose how to free each operator, then apply and save.',
+    body: `<form class="stack plan-stop-form" data-form="resolve-plan-conflict">
+        <div class="plan-stop-body stack">${body || '<p class="banner">No conflicts left.</p>'}</div>
+        <div class="plan-stop-footer">
+          <button class="back wide" type="button" data-act="cancel-plan-conflict">Back to editing</button>
+          <button class="primary" type="submit">Apply and save</button>
+        </div>
+      </form>`,
+  })
 }
 
 async function planningStop(stop, plan) {
@@ -996,33 +1033,35 @@ async function planningStop(stop, plan) {
     kicker: 'Planning',
     title: stop.siteName,
     lede: plan.day?.triggerResult ? 'Work has not begun. You can still change this site.' : 'The day has not started. You are editing the plan.',
-    back: `#/plan/${stop.workflow}`,
     body: `<p class="mode mode-plan">Planning</p>
-      <form class="stack" data-form="save-plan-stop">
-        <input type="hidden" name="stopId" value="${stop.id}">
-        <input type="hidden" name="siteId" value="${stop.siteId}">
-        <input type="hidden" name="workflow" value="${stop.workflow}">
-        <p class="kicker">This step</p>
-        <label class="field"><span>Start</span><input name="planStart" type="time" data-plan="start" required value="${esc(form.planStart || stop.windowStart)}"></label>
-        <label class="field"><span>End</span><input name="planEnd" type="time" data-plan="end" required value="${esc(form.planEnd || stop.windowEnd)}"></label>
-        <label class="field"><span>Duration, single operator, hours</span><input name="planHours" type="number" min="0.25" step="0.25" data-plan="duration" required value="${esc(baseHours)}"></label>
-        <p class="muted" data-plan-helper>${crewCount} operator${crewCount === 1 ? '' : 's'} · timeline duration ${esc(formatHoursLabel(wallHours))}</p>
-        <input type="hidden" name="crewCount" value="${crewCount}">
-        <input type="hidden" name="workflowKey" value="${esc(stop.workflow)}">
-        ${returnControl(stop)}
-        ${stop.workflow === 'hauling' ? `<label class="field"><span>Load buffer, minutes</span><input name="loadMinutes" type="number" min="0" required value="${esc(form.loadMinutes)}"></label>
-          <label class="field"><span>Travel, minutes</span><input name="travelMinutes" type="number" min="0" required value="${esc(form.travelMinutes)}"></label>
-          <label class="field"><span>Unload buffer, minutes</span><input name="unloadMinutes" type="number" min="0" required value="${esc(form.unloadMinutes)}"></label>` : stop.workflow === 'pushing' ? `<label class="field"><span>Leave for the next site at</span><input name="planRelease" type="time" value="${esc(form.planRelease)}"></label>` : ''}
-        <div class="card-moves"><div class="arrows">
-          <button type="button" aria-label="Move up" data-act="move-stop" data-id="${stop.id}" data-direction="-1" ${index <= 0 || prevLocked ? 'disabled' : ''}>↑</button>
-          <button type="button" aria-label="Move down" data-act="move-stop" data-id="${stop.id}" data-direction="1" ${index === siblings.length - 1 || nextLocked ? 'disabled' : ''}>↓</button>
-        </div></div>
-        ${crewList(stop.crew, plan.settings.machineAssignment, stop, !stop.startedAt)}
-        <label class="field"><span>Crew note</span><textarea name="note">${esc(form.note)}</textarea></label>
-        <p class="kicker">Site</p>
-        ${siteDetailFields(form, catalog.settings.units, { end: 'usualEnd' })}
-        <button class="back" type="button" data-act="remove-stop" data-id="${stop.id}" data-workflow="${stop.workflow}">Remove from the plan</button>
-        <button class="primary" type="submit">Save plan stop</button>
+      <form class="stack plan-stop-form" data-form="save-plan-stop">
+        <div class="plan-stop-body stack">
+          <input type="hidden" name="stopId" value="${stop.id}">
+          <input type="hidden" name="siteId" value="${stop.siteId}">
+          <input type="hidden" name="workflow" value="${stop.workflow}">
+          <p class="kicker">This step</p>
+          <label class="field"><span>Start</span><input name="planStart" type="time" data-plan="start" required value="${esc(form.planStart || stop.windowStart)}"></label>
+          <label class="field"><span>End</span><input name="planEnd" type="time" data-plan="end" required value="${esc(form.planEnd || stop.windowEnd)}"></label>
+          <label class="field"><span>Duration, single operator, hours</span><input name="planHours" type="number" min="0.25" step="0.25" data-plan="duration" required value="${esc(baseHours)}"></label>
+          <p class="muted" data-plan-helper>${crewCount} operator${crewCount === 1 ? '' : 's'} · timeline duration ${esc(formatHoursLabel(wallHours))}</p>
+          <input type="hidden" name="crewCount" value="${crewCount}">
+          <input type="hidden" name="workflowKey" value="${esc(stop.workflow)}">
+          ${returnControl(stop)}
+          ${stop.workflow === 'hauling' ? `<label class="field"><span>Load buffer, minutes</span><input name="loadMinutes" type="number" min="0" required value="${esc(form.loadMinutes)}"></label>
+            <label class="field"><span>Travel, minutes</span><input name="travelMinutes" type="number" min="0" required value="${esc(form.travelMinutes)}"></label>
+            <label class="field"><span>Unload buffer, minutes</span><input name="unloadMinutes" type="number" min="0" required value="${esc(form.unloadMinutes)}"></label>` : stop.workflow === 'pushing' ? `<label class="field"><span>Leave for the next site at</span><input name="planRelease" type="time" value="${esc(form.planRelease)}"></label>` : ''}
+          <div class="card-moves"><div class="arrows">
+            <button type="button" aria-label="Move up" data-act="move-stop" data-id="${stop.id}" data-direction="-1" ${index <= 0 || prevLocked ? 'disabled' : ''}>↑</button>
+            <button type="button" aria-label="Move down" data-act="move-stop" data-id="${stop.id}" data-direction="1" ${index === siblings.length - 1 || nextLocked ? 'disabled' : ''}>↓</button>
+          </div></div>
+          ${crewList(stop.crew, plan.settings.machineAssignment, stop, !stop.startedAt)}
+          <label class="field"><span>Crew note</span><textarea name="note">${esc(form.note)}</textarea></label>
+          ${siteDetailFields(form, catalog.settings.units, { end: 'usualEnd' })}
+          <button class="back wide" type="button" data-act="remove-stop" data-id="${stop.id}" data-workflow="${stop.workflow}">Remove from the plan</button>
+        </div>
+        <div class="plan-stop-footer">
+          <button class="primary" type="submit">Save plan stop</button>
+        </div>
       </form>
       ${moveDialog(plan, stop.workflow)}`,
   })
@@ -1621,23 +1660,33 @@ function siteDetailFields(form, units, names = {}) {
   const sandUnit = units === 'metric' ? 'm³' : 'yards'
   const showSand = form.sandTag === 'automatic' || form.sandTag === 'on_call'
   const endName = names.end || 'windowEnd'
-  return `<label class="field"><span>Name</span><input name="name" required value="${esc(form.name || '')}"></label>
-    <label class="field"><span>Address</span><input name="address" value="${esc(form.address || '')}"></label>
-    <label class="field"><span>Phone</span><input name="phone" type="tel" inputmode="tel" autocomplete="tel" value="${esc(form.phone || '')}"></label>
-    <label class="field"><span>Earliest allowed start</span><input name="bylawEarliest" type="time" value="${esc(form.bylawEarliest || '')}"></label>
-    <label class="field"><span>End By</span><input name="${endName}" type="time" value="${esc(form[endName] || form.windowEnd || '')}"></label>
-    <label class="field"><span>Pushing duration, hours</span><input name="pushHours" type="number" min="0.25" step="0.25" data-site-base="pushing" value="${esc(form.pushHours ?? hoursFromMinutes(form.pushMinutes))}"></label>
-    <label class="field"><span>Hauling duration, hours</span><input name="haulHours" type="number" min="0.25" step="0.25" data-site-base="hauling" value="${esc(form.haulHours ?? hoursFromMinutes(form.haulMinutes))}"></label>
-    <label class="field"><span>Sanding duration, hours</span><input name="sandHours" type="number" min="0.25" step="0.25" data-site-base="sanding" value="${esc(form.sandHours ?? hoursFromMinutes(form.sandMinutes))}"></label>
-    <label class="field"><span>Area (${esc(areaUnit)})</span><input name="area" type="number" step="0.01" value="${esc(form.area ?? '')}"></label>
-    ${showSand
-      ? `<label class="field"><span>Default sand (${esc(sandUnit)})</span><input name="defaultSand" type="number" step="0.01" value="${esc(form.defaultSand ?? '')}"></label>`
-      : `<input type="hidden" name="defaultSand" value="${esc(form.defaultSand ?? '')}">`}
-    <label class="field"><span>Hazards</span><input name="hazards" value="${esc(form.hazards || '')}"></label>
-    <label class="field"><span>Notes</span><textarea name="notes">${esc(form.notes || '')}</textarea></label>
-    ${serviceSelect('pushTag', 'Pushing', form.pushTag || 'automatic')}
-    ${serviceSelect('sandTag', 'Sanding', form.sandTag || 'automatic')}
-    ${serviceSelect('haulTag', 'Hauling', form.haulTag || 'off')}`
+  return `<section class="form-section">
+      <h2 class="form-section-title">Client Info</h2>
+      <label class="field"><span>Name</span><input name="name" required value="${esc(form.name || '')}"></label>
+      <label class="field"><span>Address</span><input name="address" value="${esc(form.address || '')}"></label>
+      <label class="field"><span>Phone</span><input name="phone" type="tel" inputmode="tel" autocomplete="tel" value="${esc(form.phone || '')}"></label>
+    </section>
+    <section class="form-section">
+      <h2 class="form-section-title">Site Time</h2>
+      <label class="field"><span>Earliest allowed start</span><input name="bylawEarliest" type="time" value="${esc(form.bylawEarliest || '')}"></label>
+      <label class="field"><span>End By</span><input name="${endName}" type="time" value="${esc(form[endName] || form.windowEnd || '')}"></label>
+      <p class="muted">Duration is the single-operator hours required to complete the site. More operators shorten the timeline.</p>
+      <label class="field"><span>Pushing duration, hours</span><input name="pushHours" type="number" min="0.25" step="0.25" data-site-base="pushing" value="${esc(form.pushHours ?? hoursFromMinutes(form.pushMinutes))}"></label>
+      <label class="field"><span>Hauling duration, hours</span><input name="haulHours" type="number" min="0.25" step="0.25" data-site-base="hauling" value="${esc(form.haulHours ?? hoursFromMinutes(form.haulMinutes))}"></label>
+      <label class="field"><span>Sanding duration, hours</span><input name="sandHours" type="number" min="0.25" step="0.25" data-site-base="sanding" value="${esc(form.sandHours ?? hoursFromMinutes(form.sandMinutes))}"></label>
+    </section>
+    <section class="form-section">
+      <h2 class="form-section-title">Site Info</h2>
+      <label class="field"><span>Area (${esc(areaUnit)})</span><input name="area" type="number" step="0.01" value="${esc(form.area ?? '')}"></label>
+      ${showSand
+        ? `<label class="field"><span>Default sand (${esc(sandUnit)})</span><input name="defaultSand" type="number" step="0.01" value="${esc(form.defaultSand ?? '')}"></label>`
+        : `<input type="hidden" name="defaultSand" value="${esc(form.defaultSand ?? '')}">`}
+      <label class="field"><span>Hazards</span><input name="hazards" value="${esc(form.hazards || '')}"></label>
+      <label class="field"><span>Notes</span><textarea name="notes">${esc(form.notes || '')}</textarea></label>
+      ${serviceSelect('pushTag', 'Pushing', form.pushTag || 'automatic')}
+      ${serviceSelect('sandTag', 'Sanding', form.sandTag || 'automatic')}
+      ${serviceSelect('haulTag', 'Hauling', form.haulTag || 'off')}
+    </section>`
 }
 
 async function siteForm(id) {
@@ -2587,23 +2636,86 @@ const actions = {
       body: siteBody,
     })
     if (siteResult.status !== 200) return fail(siteResult.payload.error)
+    const stopBody = {
+      windowStart: data.planStart,
+      windowEnd: planEnd,
+      baseMinutes,
+      releaseAt: data.planRelease || '',
+      travelMinutes: Number(data.travelMinutes),
+      loadMinutes: Number(data.loadMinutes),
+      unloadMinutes: Number(data.unloadMinutes),
+    }
     const stopResult = await api(`/api/stops/${data.stopId}`, {
       method: 'PATCH',
-      body: {
-        windowStart: data.planStart,
-        windowEnd: planEnd,
-        baseMinutes,
-        releaseAt: data.planRelease || '',
-        travelMinutes: Number(data.travelMinutes),
-        loadMinutes: Number(data.loadMinutes),
-        unloadMinutes: Number(data.unloadMinutes),
-      },
+      body: stopBody,
     })
+    if (stopResult.status === 409 && Array.isArray(stopResult.payload.conflicts)) {
+      state.catalog = null
+      state.plan = null
+      state.error = ''
+      state.planConflict = {
+        stopId: data.stopId,
+        workflow,
+        note: data.note || '',
+        pending: stopBody,
+        conflicts: stopResult.payload.conflicts,
+        choices: {},
+      }
+      go(`#/stop/${data.stopId}`)
+      return
+    }
     if (stopResult.status !== 200) return fail(stopResult.payload.error)
     await api(`/api/stops/${data.stopId}/note`, { method: 'POST', body: { note: data.note || '' } })
     state.catalog = null
     state.plan = null
     state.editorKey = ''
+    state.planConflict = null
+    go(`#/plan/${workflow}`, stopResult.payload.warning || 'Plan stop saved.')
+  },
+  'cancel-plan-conflict'() {
+    state.planConflict = null
+    state.error = ''
+    draw()
+  },
+  async 'resolve-plan-conflict'(data) {
+    const conflict = state.planConflict
+    if (!conflict?.pending) return fail('Nothing to resolve.')
+    const resolutions = []
+    for (const item of conflict.conflicts || []) {
+      const key = conflictKey(item)
+      const action = data[`action:${key}`]
+      if (!action) return fail(`Choose what to do with ${item.operatorLabel}.`)
+      if (action === 'move' && !item.sameWorkflow) {
+        return fail(`${item.operatorLabel}: move only works on the same plan. Remove them from one site instead.`)
+      }
+      resolutions.push({
+        operatorId: item.operatorId,
+        otherStopId: item.otherStopId,
+        action,
+        at: item.moveAt,
+      })
+    }
+    const stopResult = await api(`/api/stops/${conflict.stopId}`, {
+      method: 'PATCH',
+      body: { ...conflict.pending, resolutions },
+    })
+    if (stopResult.status === 409 && Array.isArray(stopResult.payload.conflicts)) {
+      state.planConflict = {
+        ...conflict,
+        conflicts: stopResult.payload.conflicts,
+        choices: {},
+      }
+      state.error = ''
+      draw()
+      return
+    }
+    if (stopResult.status !== 200) return fail(stopResult.payload.error)
+    await api(`/api/stops/${conflict.stopId}/note`, { method: 'POST', body: { note: conflict.note || '' } })
+    const workflow = conflict.workflow
+    state.catalog = null
+    state.plan = null
+    state.editorKey = ''
+    state.planConflict = null
     go(`#/plan/${workflow}`, stopResult.payload.warning || 'Plan stop saved.')
   },
   'open-crew'() {
