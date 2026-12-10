@@ -10,6 +10,20 @@ import {
 
 const TIMELINE_PX_PER_MIN = 1.25
 const TIMELINE_MAX_COLUMNS = 5
+const TIMELINE_COL_WIDTH = 220
+const MOVE_COLORS = ['#8b0e04', '#8d5a12', '#1c5c4a', '#2f5d8a', '#a34a1a', '#4a6741']
+
+function moveColorMap(moves = []) {
+  const colors = new Map()
+  moves.forEach((move, index) => {
+    colors.set(move.id, MOVE_COLORS[index % MOVE_COLORS.length])
+  })
+  return colors
+}
+
+function moveColorStyle(color) {
+  return color ? `--move-color:${color}` : ''
+}
 
 const state = {
   me: null,
@@ -49,6 +63,7 @@ const state = {
   moveTimer: 0,
   pollTimer: 0,
   planConflict: null,
+  expandedStops: {},
 }
 
 const screenEl = () => document.querySelector('#screen')
@@ -733,16 +748,19 @@ function planTimelineBoard(workflow, plan) {
     end: stop.windowEndMinute ?? minutesOf(stop.windowEnd),
   }))
   const packed = assignOverlapColumns(intervals, TIMELINE_MAX_COLUMNS)
+  const cols = Math.max(1, packed.columnCount)
   const rangeStart = Math.min(...intervals.map((item) => item.start))
   const rangeEnd = Math.max(...intervals.map((item) => item.end))
   const spine = hourSpine(rangeStart, rangeEnd)
   const height = Math.max(120, (spine.rangeEnd - spine.rangeStart) * TIMELINE_PX_PER_MIN)
   const moves = (plan.moves || []).filter((move) => move.workflow === workflow)
+  const colors = moveColorMap(moves)
   const highlight = state.focusMove || null
-  const columns = Array.from({ length: packed.columnCount }, (_, column) => {
+  const expanded = state.expandedStops || {}
+  const columns = Array.from({ length: cols }, (_, column) => {
     const cards = stops
       .filter((stop) => packed.byId[stop.id] === column)
-      .map((stop) => timelineCard(stop, spine.rangeStart, plan.settings.machineAssignment, highlight))
+      .map((stop) => timelineCard(stop, spine.rangeStart, plan.settings.machineAssignment, highlight, colors, expanded[stop.id]))
       .join('')
     return `<div class="plan-col" data-col="${column}">${cards}</div>`
   }).join('')
@@ -753,17 +771,18 @@ function planTimelineBoard(workflow, plan) {
   const ticks = moves.map((move) => {
     const top = (move.atMinute - spine.rangeStart) * TIMELINE_PX_PER_MIN
     const on = highlight && highlight.moveId === move.id
-    return `<button type="button" class="plan-tick ${on ? 'is-on' : ''}" style="top:${top}px" data-act="focus-move" data-move="${esc(move.id)}" data-from="${esc(move.fromStopId)}" data-to="${esc(move.toStopId)}" aria-label="Transfer at ${esc(move.atLabel)}"></button>`
+    const color = colors.get(move.id) || MOVE_COLORS[0]
+    return `<button type="button" class="plan-tick ${on ? 'is-on' : ''}" style="top:${top}px;${moveColorStyle(color)}" data-act="focus-move" data-move="${esc(move.id)}" data-from="${esc(move.fromStopId)}" data-to="${esc(move.toStopId)}" aria-label="Transfer at ${esc(move.atLabel)}"></button>`
   }).join('')
   return `<div class="plan-timeline-scroll">
-      <div class="plan-timeline" style="--timeline-height:${height}px;--timeline-cols:${packed.columnCount}">
+      <div class="plan-timeline" style="--timeline-height:${height}px;--timeline-cols:${cols};--timeline-col-width:${TIMELINE_COL_WIDTH}px">
         <div class="plan-spine" aria-hidden="false">${marks}${ticks}</div>
         <div class="plan-columns">${columns}</div>
       </div>
     </div>`
 }
 
-function timelineCard(stop, rangeStart, assigning, highlight) {
+function timelineCard(stop, rangeStart, assigning, highlight, colors = new Map(), isExpanded = false) {
   const start = stop.windowStartMinute ?? minutesOf(stop.windowStart)
   const end = stop.windowEndMinute ?? minutesOf(stop.windowEnd)
   const top = (start - rangeStart) * TIMELINE_PX_PER_MIN
@@ -771,31 +790,40 @@ function timelineCard(stop, rangeStart, assigning, highlight) {
   const locked = Boolean(stop.startedAt)
   const focus = highlight && (highlight.from === stop.id || highlight.to === stop.id)
   const kicker = stop.isReturn ? 'Return' : stop.status === 'incomplete' ? 'Incomplete' : stop.status === 'partial' ? 'Partly done' : stop.status
-  return `<article class="tl-card ${focus ? 'is-focus' : ''}${stop.status === 'incomplete' ? ' is-incomplete' : ''}" style="top:${top}px;height:${height}px" data-stop="${esc(stop.id)}">
-      <div class="tl-card-body">
-        <p class="kicker">${esc(kicker)}</p>
-        <h2><a href="#/stop/${stop.id}">${esc(stop.siteName)}</a></h2>
-        <p class="muted">${esc(clockLabel(stop.windowStart))}–${esc(clockLabel(stop.windowEnd))}${stop.releaseAt ? ` · leave ${esc(clockLabel(stop.releaseAt))}` : ''}</p>
-        ${stop.bylawWarning ? `<p class="banner">${esc(stop.bylawWarning)}</p>` : ''}
-        ${assigning ? `<p class="muted">${esc((stop.crew || []).map((seat) => seat.machineCode || 'No machine').filter(Boolean).join(' · '))}</p>` : ''}
+  const crewCount = (stop.crew || []).length
+  const contentGuess = 64 + crewCount * 42 + (stop.bylawWarning ? 28 : 0) + (assigning ? 22 : 0)
+  const clipped = contentGuess > height + 8
+  const expand = clipped || isExpanded
+    ? `<button type="button" class="tl-expand" data-act="toggle-card-expand" data-id="${esc(stop.id)}" aria-expanded="${isExpanded ? 'true' : 'false'}" aria-label="${isExpanded ? 'Collapse card' : 'Expand card'}">${isExpanded ? '▴' : '▾'}</button>`
+    : ''
+  return `<article class="tl-card ${focus ? 'is-focus' : ''}${stop.status === 'incomplete' ? ' is-incomplete' : ''}${isExpanded ? ' is-expanded' : ''}" style="top:${top}px;--card-h:${height}px;height:${isExpanded ? 'auto' : `${height}px`};min-height:${height}px" data-stop="${esc(stop.id)}">
+      <div class="tl-card-main">
+        <div class="tl-card-body">
+          <p class="kicker">${esc(kicker)}</p>
+          <h2><a href="#/stop/${stop.id}">${esc(stop.siteName)}</a></h2>
+          <p class="muted">${esc(clockLabel(stop.windowStart))}–${esc(clockLabel(stop.windowEnd))}${stop.releaseAt ? ` · leave ${esc(clockLabel(stop.releaseAt))}` : ''}</p>
+          ${stop.bylawWarning ? `<p class="banner">${esc(stop.bylawWarning)}</p>` : ''}
+          ${assigning ? `<p class="muted">${esc((stop.crew || []).map((seat) => seat.machineCode || 'No machine').filter(Boolean).join(' · '))}</p>` : ''}
+        </div>
+        <div class="tl-crew" role="group" aria-label="Crew">
+          ${(stop.crew || []).map((seat) => timelineCrewChip(stop, seat, locked, colors)).join('')}
+        </div>
       </div>
-      <div class="tl-crew" role="group" aria-label="Crew">
-        ${(stop.crew || []).map((seat) => timelineCrewChip(stop, seat, locked)).join('')}
-      </div>
+      ${expand}
     </article>`
 }
 
-function timelineCrewChip(stop, seat, locked) {
+function timelineCrewChip(stop, seat, locked, colors = new Map()) {
   const leaving = Boolean(seat.leaving && seat.releaseAt)
   const joining = Boolean(seat.joining)
-  const label = leaving
-    ? `${seat.operatorLabel} →`
-    : joining
-      ? `→ ${seat.operatorLabel}`
-      : seat.operatorLabel
-  const kind = leaving ? 'is-leave' : joining ? 'is-join' : ''
-  if (locked) return `<span class="tl-chip ${kind}">${esc(label)}</span>`
-  return `<button type="button" class="tl-chip ${kind}" data-act="open-operator-move" data-stop="${esc(stop.id)}" data-operator="${esc(seat.operatorId)}" data-name="${esc(seat.operatorLabel)}" data-at="${esc(seat.releaseAt || stop.windowEnd || '')}" data-to="${esc(seat.moveToStopId || '')}" data-move="${esc(seat.moveId || '')}">${esc(label)}</button>`
+  const joinColor = colors.get(seat.joinMoveId) || ''
+  const leaveColor = colors.get(seat.leaveMoveId || (leaving ? seat.moveId : '')) || ''
+  const joinArrow = joining ? `<span class="tl-arrow tl-arrow-in" style="${moveColorStyle(joinColor)}">→</span>` : ''
+  const leaveArrow = leaving ? `<span class="tl-arrow tl-arrow-out" style="${moveColorStyle(leaveColor)}">→</span>` : ''
+  const body = `${joinArrow}<span class="tl-chip-name">${esc(seat.operatorLabel)}</span>${leaveArrow}`
+  const moveId = seat.leaveMoveId || seat.moveId || ''
+  if (locked) return `<span class="tl-chip">${body}</span>`
+  return `<button type="button" class="tl-chip" data-act="open-operator-move" data-stop="${esc(stop.id)}" data-operator="${esc(seat.operatorId)}" data-name="${esc(seat.operatorLabel)}" data-at="${esc(seat.releaseAt || stop.windowEnd || '')}" data-to="${esc(seat.moveToStopId || '')}" data-move="${esc(moveId)}">${body}</button>`
 }
 
 async function planView(workflow) {
@@ -917,13 +945,12 @@ function teamButton(stop, teams) {
 
 function crewList(crew, assigning, stop, canSwitch) {
   return `<ul class="crew">${crew.map((seat) => {
-    const chip = seat.leaving && seat.releaseAt
-      ? `${seat.operatorLabel} →`
-      : seat.joining
-        ? `→ ${seat.operatorLabel}`
-        : seat.operatorLabel
+    const leaving = Boolean(seat.leaving && seat.releaseAt)
+    const joining = Boolean(seat.joining)
+    const chip = `${joining ? '→ ' : ''}${seat.operatorLabel}${leaving ? ' →' : ''}`
+    const kind = leaving && joining ? 'is-leave is-join' : leaving ? 'is-leave' : joining ? 'is-join' : ''
     return `<li>
-    <div class="crew-line"><strong class="${seat.leaving ? 'is-leave' : seat.joining ? 'is-join' : ''}">${esc(chip)}</strong>${canSwitch && stop && !seat.hideSwitch ? `<button type="button" class="crew-switch" data-act="open-operator-move" data-stop="${esc(stop.id)}" data-operator="${esc(seat.operatorId)}" data-name="${esc(seat.operatorLabel)}" data-at="${esc(seat.releaseAt || stop.windowEnd || '')}" data-to="${esc(seat.moveToStopId || '')}" data-move="${esc(seat.moveId || '')}">${seat.releaseLabel ? `Edit · ${esc(seat.releaseLabel)}` : 'Edit'}</button>` : ''}</div>
+    <div class="crew-line"><strong class="${kind}">${esc(chip)}</strong>${canSwitch && stop && !seat.hideSwitch ? `<button type="button" class="crew-switch" data-act="open-operator-move" data-stop="${esc(stop.id)}" data-operator="${esc(seat.operatorId)}" data-name="${esc(seat.operatorLabel)}" data-at="${esc(seat.releaseAt || stop.windowEnd || '')}" data-to="${esc(seat.moveToStopId || '')}" data-move="${esc(seat.leaveMoveId || seat.moveId || '')}">${seat.releaseLabel ? `Edit · ${esc(seat.releaseLabel)}` : 'Edit'}</button>` : ''}</div>
     ${assigning ? `<span>${esc(seat.machineCode || 'No machine')}</span>` : ''}
   </li>`
   }).join('')}</ul>`
@@ -977,15 +1004,19 @@ function conflictStop(stop, conflict) {
   const body = rows.map((item) => {
     const key = conflictKey(item)
     const chosen = choices[key] || ''
-    const moveLabel = item.sameWorkflow
-      ? `Move from ${item.otherSiteName} to this site at ${clockLabel(item.moveAt)}`
-      : `Remove from ${item.otherSiteName} (move only works on the same plan)`
+    const startLabel = item.sameWorkflow
+      ? `Move from ${item.otherSiteName} to this site when this site starts (${clockLabel(item.moveAt)})`
+      : `Move when this starts (same plan only)`
+    const endLabel = item.sameWorkflow
+      ? `Move from ${item.otherSiteName} to this site when ${item.otherSiteName} ends (${clockLabel(item.moveAtOtherEnd || item.otherWindowEnd)})`
+      : `Move when the other site ends (same plan only)`
     return `<fieldset class="conflict-card">
       <legend>${esc(item.operatorLabel)}</legend>
       <p class="muted">Busy on ${esc(item.otherSiteName)} (${esc(clockLabel(item.otherWindowStart))}–${esc(clockLabel(item.otherWindowEnd))}) while this site is ${esc(clockLabel(item.currentWindowStart))}–${esc(clockLabel(item.currentWindowEnd))}.</p>
       <label class="choice"><input type="radio" name="action:${esc(key)}" value="remove-current" ${chosen === 'remove-current' ? 'checked' : ''}> Remove from <strong>this</strong> site (${esc(item.currentSiteName)})</label>
       <label class="choice"><input type="radio" name="action:${esc(key)}" value="remove-other" ${chosen === 'remove-other' ? 'checked' : ''}> Remove from <strong>${esc(item.otherSiteName)}</strong></label>
-      <label class="choice"><input type="radio" name="action:${esc(key)}" value="move" ${chosen === 'move' ? 'checked' : ''} ${item.sameWorkflow ? '' : 'disabled'}> ${esc(moveLabel)}</label>
+      <label class="choice"><input type="radio" name="action:${esc(key)}" value="move" ${chosen === 'move' ? 'checked' : ''} ${item.sameWorkflow ? '' : 'disabled'}> ${esc(startLabel)}</label>
+      <label class="choice"><input type="radio" name="action:${esc(key)}" value="move-other-end" ${chosen === 'move-other-end' ? 'checked' : ''} ${item.sameWorkflow ? '' : 'disabled'}> ${esc(endLabel)}</label>
     </fieldset>`
   }).join('')
   return screen({
@@ -2719,6 +2750,14 @@ const actions = {
     state.error = ''
     draw()
   },
+  'toggle-card-expand'(button) {
+    const id = button.dataset.id
+    if (!id) return
+    state.expandedStops = { ...(state.expandedStops || {}) }
+    if (state.expandedStops[id]) delete state.expandedStops[id]
+    else state.expandedStops[id] = true
+    draw()
+  },
   async 'resolve-plan-conflict'(data) {
     const conflict = state.planConflict
     if (!conflict?.pending) return fail('Nothing to resolve.')
@@ -2727,14 +2766,14 @@ const actions = {
       const key = conflictKey(item)
       const action = data[`action:${key}`]
       if (!action) return fail(`Choose what to do with ${item.operatorLabel}.`)
-      if (action === 'move' && !item.sameWorkflow) {
+      if ((action === 'move' || action === 'move-other-end') && !item.sameWorkflow) {
         return fail(`${item.operatorLabel}: move only works on the same plan. Remove them from one site instead.`)
       }
       resolutions.push({
         operatorId: item.operatorId,
         otherStopId: item.otherStopId,
         action,
-        at: item.moveAt,
+        at: action === 'move-other-end' ? (item.moveAtOtherEnd || item.otherWindowEnd) : item.moveAt,
       })
     }
     const stopResult = await api(`/api/stops/${conflict.stopId}`, {

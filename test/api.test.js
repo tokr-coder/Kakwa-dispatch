@@ -1964,6 +1964,7 @@ test('overlapping crew offers resolutions instead of only blocking', async () =>
     assert.ok(Array.isArray(conflict.payload.conflicts))
     assert.equal(conflict.payload.conflicts[0].operatorId, 'op-1')
     assert.equal(conflict.payload.conflicts[0].otherStopId, head.payload.stop.id)
+    assert.equal(conflict.payload.conflicts[0].moveAtOtherEnd, '06:00')
     const resolved = await api(`/api/stops/${tail.payload.stop.id}`, { method: 'PATCH', body: {
       windowStart: '05:30', windowEnd: '07:30', baseMinutes: 120,
       resolutions: [{
@@ -1981,6 +1982,58 @@ test('overlapping crew offers resolutions instead of only blocking', async () =>
     assert.ok(!northStop.crew.some((seat) => seat.operatorId === 'op-1'))
     assert.ok(northStop.crew.some((seat) => seat.operatorId === 'op-3'))
     assert.ok(cedarStop.crew.some((seat) => seat.operatorId === 'op-1'))
+  } finally {
+    await api('/api/sites/site-northgate', { method: 'PATCH', body: north })
+    await api('/api/sites/site-cedar', { method: 'PATCH', body: cedar })
+  }
+})
+
+test('busy conflict can move the operator when the other site ends', async () => {
+  const api = client()
+  await api('/api/auth/login', { method: 'POST', body: { email: 'dispatcher@kakwa.example', password: 'spruce-day-shift' } })
+  const catalog = await api('/api/catalog')
+  const north = catalog.payload.sites.find((site) => site.id === 'site-northgate')
+  const cedar = catalog.payload.sites.find((site) => site.id === 'site-cedar')
+  try {
+    assert.equal((await api('/api/sites/site-northgate', { method: 'PATCH', body: { ...north, pushMinutes: 120 } })).status, 200)
+    assert.equal((await api('/api/sites/site-cedar', { method: 'PATCH', body: { ...cedar, pushMinutes: 120 } })).status, 200)
+    const date = addDays(today, 52)
+    assert.equal((await api('/api/plan/start', { method: 'POST', body: { date, workflow: 'pushing', start: '05:00' } })).status, 200)
+    const head = await api('/api/stops', { method: 'POST', body: {
+      date, workflow: 'pushing', siteId: 'site-northgate', operatorIds: ['op-1', 'op-3'],
+    } })
+    assert.equal(head.status, 200, head.payload.error)
+    const tail = await api('/api/stops', { method: 'POST', body: {
+      date, workflow: 'pushing', siteId: 'site-cedar', operatorIds: ['op-2'],
+    } })
+    assert.equal(tail.status, 200, tail.payload.error)
+    await api(`/api/stops/${tail.payload.stop.id}/add-crew`, { method: 'POST', body: { operatorId: 'op-1' } })
+    const conflict = await api(`/api/stops/${tail.payload.stop.id}`, { method: 'PATCH', body: {
+      windowStart: '05:30', windowEnd: '07:30', baseMinutes: 120,
+    } })
+    assert.equal(conflict.status, 409, conflict.payload.error)
+    const hit = conflict.payload.conflicts.find((row) => row.operatorId === 'op-1')
+    assert.ok(hit)
+    assert.equal(hit.moveAtOtherEnd, head.payload.stop.windowEnd)
+    const resolved = await api(`/api/stops/${tail.payload.stop.id}`, { method: 'PATCH', body: {
+      windowStart: '05:30', windowEnd: '07:30', baseMinutes: 120,
+      resolutions: [{
+        operatorId: 'op-1',
+        otherStopId: head.payload.stop.id,
+        action: 'move-other-end',
+        at: hit.moveAtOtherEnd,
+      }],
+    } })
+    assert.equal(resolved.status, 200, resolved.payload.error)
+    const plan = await api(`/api/plan?date=${date}`)
+    const northStop = plan.payload.stops.find((stop) => stop.id === head.payload.stop.id)
+    const cedarStop = plan.payload.stops.find((stop) => stop.id === tail.payload.stop.id)
+    const leaving = northStop.crew.find((seat) => seat.operatorId === 'op-1')
+    const joining = cedarStop.crew.find((seat) => seat.operatorId === 'op-1')
+    assert.equal(leaving.leaving, true)
+    assert.equal(leaving.releaseAt, hit.moveAtOtherEnd)
+    assert.equal(joining.joining, true)
+    assert.equal(joining.joinAt, hit.moveAtOtherEnd)
   } finally {
     await api('/api/sites/site-northgate', { method: 'PATCH', body: north })
     await api('/api/sites/site-cedar', { method: 'PATCH', body: cedar })

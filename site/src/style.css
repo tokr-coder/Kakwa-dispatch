@@ -586,13 +586,15 @@ textarea.log { white-space: pre-wrap; overflow-wrap: anywhere; font-weight: 400;
 .plan-timeline {
   --timeline-height: 320px;
   --timeline-cols: 1;
+  --timeline-col-width: 220px;
   --spine-width: 56px;
   position: relative;
   display: grid;
-  grid-template-columns: var(--spine-width) minmax(0, 1fr);
+  grid-template-columns: var(--spine-width) max-content;
+  width: max-content;
+  max-width: 100%;
   min-height: var(--timeline-height);
   height: var(--timeline-height);
-  min-width: calc(var(--spine-width) + (min(var(--timeline-cols), 1) * 220px));
 }
 .plan-spine {
   position: sticky;
@@ -618,7 +620,7 @@ textarea.log { white-space: pre-wrap; overflow-wrap: anywhere; font-weight: 400;
   content: "";
   position: absolute;
   left: var(--spine-width);
-  right: -9999px;
+  width: calc(var(--timeline-cols) * (var(--timeline-col-width) + 10px) + 8px);
   top: 50%;
   border-top: 1px dashed rgba(139, 14, 4, 0.18);
   pointer-events: none;
@@ -631,33 +633,40 @@ textarea.log { white-space: pre-wrap; overflow-wrap: anywhere; font-weight: 400;
   margin: -8px 0 0 -8px;
   border: 0;
   border-radius: 50%;
-  background: var(--spruce);
-  box-shadow: 0 0 0 3px var(--spruce-soft);
+  background: var(--move-color, var(--spruce));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--move-color, var(--spruce)) 22%, white);
   z-index: 4;
 }
-.plan-tick.is-on { box-shadow: 0 0 0 4px rgba(139, 14, 4, 0.35); }
+.plan-tick.is-on { box-shadow: 0 0 0 4px color-mix(in srgb, var(--move-color, var(--spruce)) 40%, white); }
 .plan-columns {
   position: relative;
   display: grid;
-  grid-template-columns: repeat(var(--timeline-cols), minmax(200px, 1fr));
+  grid-template-columns: repeat(var(--timeline-cols), var(--timeline-col-width));
   gap: 10px;
   padding: 8px 10px 8px 8px;
-  min-width: calc(var(--timeline-cols) * 210px);
+  width: calc(var(--timeline-cols) * var(--timeline-col-width) + (var(--timeline-cols) - 1) * 10px + 18px);
 }
 .plan-col { position: relative; min-width: 0; }
 .tl-card {
+  --card-h: 56px;
   position: absolute;
   left: 0;
   right: 0;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
   padding: 8px 8px 8px 10px;
   border: 1px solid var(--line);
   border-radius: 12px;
   background: white;
   box-shadow: var(--shadow);
   overflow: hidden;
+}
+.tl-card-main {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  min-height: 0;
 }
 .tl-card.is-incomplete,
 .card.is-incomplete {
@@ -667,6 +676,12 @@ textarea.log { white-space: pre-wrap; overflow-wrap: anywhere; font-weight: 400;
 .tl-card.is-focus {
   border-color: var(--spruce);
   box-shadow: 0 0 0 2px var(--spruce-soft), var(--shadow);
+}
+.tl-card.is-expanded {
+  z-index: 5;
+  overflow: visible;
+  height: auto;
+  min-height: var(--card-h);
 }
 .tl-card-body { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .tl-card-body h2 { font-size: 1.15rem; margin: 0; }
@@ -679,6 +694,9 @@ textarea.log { white-space: pre-wrap; overflow-wrap: anywhere; font-weight: 400;
   min-width: 84px;
 }
 .tl-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   min-height: 36px;
   padding: 0 10px;
   border: 1px solid var(--line);
@@ -693,22 +711,32 @@ textarea.log { white-space: pre-wrap; overflow-wrap: anywhere; font-weight: 400;
   text-align: left;
   white-space: nowrap;
 }
+.tl-chip-name { min-width: 0; }
+.tl-arrow {
+  flex: 0 0 auto;
+  color: var(--move-color, var(--spruce));
+  font-weight: 700;
+}
 button.tl-chip { cursor: pointer; }
-.tl-chip.is-leave,
-.tl-chip.is-join,
+.tl-expand {
+  align-self: center;
+  min-height: 28px;
+  min-width: 36px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 0.85rem;
+  line-height: 1;
+}
 .crew-line .is-leave,
 .crew-line .is-join {
-  border-color: var(--spruce);
   color: var(--spruce);
-  background: var(--spruce-soft);
 }
 @media (max-width: 720px) {
   body.plan-wide .shell { width: min(100%, 480px); }
   .plan-timeline {
-    min-width: calc(var(--spine-width) + 240px);
-  }
-  .plan-columns {
-    grid-template-columns: repeat(var(--timeline-cols), minmax(220px, 240px));
-    min-width: calc(var(--timeline-cols) * 230px);
+    --timeline-col-width: 240px;
   }
 }

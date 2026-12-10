@@ -530,6 +530,8 @@ export function publicStop(db, stop, settings = getSettings(db)) {
         switchTo: ownedSwitch ? ownedSwitch.to_team : '',
         switchId: ownedSwitch ? ownedSwitch.id : '',
         moveId: leavingMove?.id || joiningMove?.id || '',
+        joinMoveId: joiningMove?.id || '',
+        leaveMoveId: leavingMove?.id || '',
         moveToStopId: leavingMove?.to_stop_id || '',
         leaving: Boolean(leavingMove || (leaveAt != null && leaveAt < stop.window_end)),
         joining: Boolean(joiningMove || (seat.join_at != null && seat.join_at > stop.window_start)),
@@ -1009,6 +1011,7 @@ export function operatorConflictsForStop(db, stopId) {
         otherWindowStart: formatTime(other.window_start),
         otherWindowEnd: formatTime(other.window_end),
         moveAt: formatTime(moveAt),
+        moveAtOtherEnd: formatTime(other.window_end),
         sameWorkflow: other.workflow === current.workflow,
       })
     }
@@ -1083,14 +1086,16 @@ function applyOverlapResolutions(db, current, resolutions = []) {
       writeCrewWithoutOperator(db, other.id, operatorId)
       continue
     }
-    if (action === 'move') {
+    if (action === 'move' || action === 'move-other-end') {
       if (other.workflow !== current.workflow) {
         throw new HttpError(400, 'Moves only work between sites on the same plan.')
       }
       if (workBegun(other)) throw new HttpError(400, 'Work has already begun on that site.')
       const seat = crewFor(db, other.id).find((row) => row.operator_id === operatorId)
       if (!seat) throw new HttpError(400, 'That operator is not on the other site.')
-      const when = parseTime(item.at) ?? current.window_start
+      const when = action === 'move-other-end'
+        ? (parseTime(item.at) ?? other.window_end)
+        : (parseTime(item.at) ?? current.window_start)
       if (!(other.window_start < when && when <= other.window_end)) {
         throw new HttpError(400, 'Pick a leave time during the other site.')
       }
