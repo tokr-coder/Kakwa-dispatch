@@ -2254,6 +2254,88 @@ test('adding crew shortens wall end without inflating single-operator base', asy
   }
 })
 
+test('shortened stop pulls leave and destination, with move-when-finished for other crew', async () => {
+  const api = client()
+  await api('/api/auth/login', { method: 'POST', body: { email: 'dispatcher@kakwa.example', password: 'spruce-day-shift' } })
+  const catalog = await api('/api/catalog')
+  const north = catalog.payload.sites.find((site) => site.id === 'site-northgate')
+  const horizon = catalog.payload.sites.find((site) => site.id === 'site-horizon')
+  const river = catalog.payload.sites.find((site) => site.id === 'site-riverstone')
+  try {
+    assert.equal((await api('/api/sites/site-northgate', { method: 'PATCH', body: { ...north, pushMinutes: 120 } })).status, 200)
+    assert.equal((await api('/api/sites/site-horizon', { method: 'PATCH', body: { ...horizon, pushMinutes: 120 } })).status, 200)
+    assert.equal((await api('/api/sites/site-riverstone', { method: 'PATCH', body: { ...river, pushMinutes: 60 } })).status, 200)
+    const date = addDays(today, 83)
+    assert.equal((await api('/api/plan/start', { method: 'POST', body: { date, workflow: 'pushing', start: '05:00' } })).status, 200)
+
+    const prior = await api('/api/stops', { method: 'POST', body: {
+      date, workflow: 'pushing', siteId: 'site-riverstone', operatorIds: ['op-3'],
+    } })
+    assert.equal(prior.status, 200, prior.payload.error)
+    assert.equal(prior.payload.stop.windowEnd, '06:00')
+
+    const clinic = await api('/api/stops', { method: 'POST', body: {
+      date, workflow: 'pushing', siteId: 'site-northgate', operatorIds: ['op-1', 'op-2'],
+    } })
+    assert.equal(clinic.status, 200, clinic.payload.error)
+    assert.equal(clinic.payload.stop.windowStart, '05:00')
+    assert.equal(clinic.payload.stop.windowEnd, '06:00')
+
+    const dest = await api('/api/stops', { method: 'POST', body: {
+      date, workflow: 'pushing', siteId: 'site-horizon', operatorIds: ['op-3'],
+    } })
+    assert.equal(dest.status, 200, dest.payload.error)
+    const pinned = await api(`/api/stops/${dest.payload.stop.id}`, { method: 'PATCH', body: {
+      windowStart: '06:00', baseMinutes: 120,
+    } })
+    assert.equal(pinned.status, 200, pinned.payload.error)
+    assert.equal(pinned.payload.stop.windowStart, '06:00')
+
+    const moved = await api(`/api/stops/${clinic.payload.stop.id}/move-crew`, { method: 'POST', body: {
+      operatorId: 'op-1', at: '06:00', toStopId: dest.payload.stop.id,
+    } })
+    assert.equal(moved.status, 200, moved.payload.error)
+    assert.equal(moved.payload.moves.length, 1)
+    assert.equal(moved.payload.moves[0].at, '06:00')
+
+    const added = await api(`/api/stops/${clinic.payload.stop.id}/add-crew`, {
+      method: 'POST', body: { operatorId: 'op-4' },
+    })
+    assert.equal(added.status, 200, added.payload.error)
+    const shortened = added.payload.stops.find((stop) => stop.id === clinic.payload.stop.id)
+    const destination = added.payload.stops.find((stop) => stop.id === dest.payload.stop.id)
+    const priorStop = added.payload.stops.find((stop) => stop.id === prior.payload.stop.id)
+    assert.equal(shortened.baseMinutes, 120)
+    assert.equal(shortened.windowEnd, '05:40')
+    const pulled = added.payload.moves.find((move) => move.fromStopId === clinic.payload.stop.id && move.operatorId === 'op-1')
+    assert.ok(pulled)
+    assert.equal(pulled.at, '05:40')
+    assert.equal(destination.windowStart, '05:40')
+    const lateJoin = added.payload.moves.find((move) => (
+      move.fromStopId === prior.payload.stop.id
+      && move.toStopId === dest.payload.stop.id
+      && move.operatorId === 'op-3'
+    ))
+    assert.ok(lateJoin, 'other dest crew should move-when-finished from prior site')
+    assert.equal(lateJoin.at, priorStop.windowEnd)
+    const joining = destination.crew.find((seat) => seat.operatorId === 'op-3')
+    assert.equal(joining.joining, true)
+    assert.equal(joining.joinAt, lateJoin.at)
+
+    // Early Leave-at still before the new end stays as early departure.
+    const withLeave = await api(`/api/stops/${clinic.payload.stop.id}`, { method: 'PATCH', body: {
+      windowStart: '05:00', baseMinutes: 120, releaseAt: '05:20',
+    } })
+    assert.equal(withLeave.status, 200, withLeave.payload.error)
+    assert.equal(withLeave.payload.stop.windowEnd, '05:40')
+    assert.equal(withLeave.payload.stop.releaseAt, '05:20')
+  } finally {
+    await api('/api/sites/site-northgate', { method: 'PATCH', body: north })
+    await api('/api/sites/site-horizon', { method: 'PATCH', body: horizon })
+    await api('/api/sites/site-riverstone', { method: 'PATCH', body: river })
+  }
+})
+
 test('mid-site leave gap-fills the next stacked site when safe', async () => {
   const api = client()
   await api('/api/auth/login', { method: 'POST', body: { email: 'dispatcher@kakwa.example', password: 'spruce-day-shift' } })

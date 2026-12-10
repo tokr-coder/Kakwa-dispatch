@@ -144,7 +144,9 @@ export function placeStopWindow(db, stop, {
   const end = wallEndFromEvents(base, start, initial, crewEvents(seats, start))
   const releaseOffset = stop.release_at == null ? null : stop.release_at - stop.window_start
   let release = releaseOffset == null ? null : start + releaseOffset
-  if (release != null && (release <= start || release > end)) release = null
+  // Leave-at earlier than the new end stays; Leave-at past the new end pulls up to the end (never drop it).
+  if (release != null && release <= start) release = null
+  else if (release != null && release > end) release = end
   db.prepare('UPDATE stops SET window_start = ?, window_end = ?, release_at = ?, base_minutes = ? WHERE id = ?')
     .run(start, end, release, base, stop.id)
   return db.prepare('SELECT * FROM stops WHERE id = ?').get(stop.id)
