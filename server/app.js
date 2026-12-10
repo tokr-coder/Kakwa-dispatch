@@ -57,6 +57,7 @@ import {
   setNote,
   addTeam,
   moveToTeam,
+  scheduleMove,
   scheduleReturn,
   scheduleSwitch,
   setTeamCrew,
@@ -70,6 +71,8 @@ import {
   stopVisit,
   switchSite,
   updateStop,
+  removeStopOperator,
+  addStopOperator,
 } from './plan.js'
 import { zonedDate } from './time.js'
 
@@ -208,6 +211,14 @@ async function route(db, method, url, body, user, token, secure = false) {
   if (method === 'POST' && stopTeam) return { body: moveToTeam(db, stopTeam[1], body.team) }
   const stopRelease = path.match(/^\/api\/stops\/([^/]+)\/release$/)
   if (method === 'POST' && stopRelease) return { body: await scheduleSwitch(db, stopRelease[1], body) }
+  const stopMoveCrew = path.match(/^\/api\/stops\/([^/]+)\/move-crew$/)
+  if (method === 'POST' && stopMoveCrew) return { body: await scheduleMove(db, stopMoveCrew[1], body) }
+  const stopRemoveCrew = path.match(/^\/api\/stops\/([^/]+)\/remove-crew$/)
+  if (method === 'POST' && stopRemoveCrew) return { body: removeStopOperator(db, stopRemoveCrew[1], body.operatorId) }
+  const stopAddCrew = path.match(/^\/api\/stops\/([^/]+)\/add-crew$/)
+  if (method === 'POST' && stopAddCrew) {
+    return { body: addStopOperator(db, stopAddCrew[1], body.operatorId, body.machineId, body.resolutions || []) }
+  }
   const stopReturn = path.match(/^\/api\/stops\/([^/]+)\/return$/)
   if (method === 'POST' && stopReturn) return { body: scheduleReturn(db, stopReturn[1]) }
   const stopNote = path.match(/^\/api\/stops\/([^/]+)\/note$/)
@@ -374,7 +385,9 @@ function send(res, status, body) {
 function sendError(res, error) {
   const status = error.status || 500
   if (status === 500) console.error(error)
-  send(res, status, { error: status === 500 ? 'Something went wrong.' : error.message })
+  const body = { error: status === 500 ? 'Something went wrong.' : error.message }
+  if (error.details && typeof error.details === 'object') Object.assign(body, error.details)
+  send(res, status, body)
 }
 
 function serveStatic(pathname, res) {

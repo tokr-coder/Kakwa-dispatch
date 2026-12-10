@@ -1,6 +1,7 @@
 export class HttpError extends Error {
-  constructor(status, message) {
+  constructor(status, message, details = null) {
     super(message)
     this.status = status
+    this.details = details
   }
 }

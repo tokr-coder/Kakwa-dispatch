@@ -1,7 +1,20 @@
 import { randomUUID } from 'node:crypto'
 import webpush from 'web-push'
+import { scaledWallMinutes, wallEndFromEvents } from '../shared/timeline.js'
 import { HttpError } from './errors.js'
 import { hashPassword } from './passwords.js'
+import {
+  crewEvents,
+  inheritOperatorIds,
+  movesFor,
+  operatorBusyUntil,
+  parseMoveTime,
+  publicMoves,
+  recalcStopAfterCrewChange,
+  retimeByCrew,
+  starterSeats,
+  writeStopCrew,
+} from './schedule.js'
 import { addDays, edmontonStamp, formatTime, hoursBetween, labelClock, labelTime, nowIso, parseTime, shiftMinute, shiftOrigin, zonedDate, zonedMinutes } from './time.js'
 import { formatMeasure, fromDisplay, SAND_STEPS_YARDS, toDisplay, unitLabel, unitsOf } from './units.js'
 import { workflowById, workflows } from './workflows.js'
@@ -60,6 +73,7 @@ export function getPlan(db, date, shift = 'morning') {
     shift,
     day: day ? publicDay(db, day, settings) : null,
     stops: day ? stopsFor(db, day.id).map((stop) => publicStop(db, stop, settings)) : [],
+    moves: day ? publicMoves(db, day, publicStop) : [],
     starts: planStarts(db, day),
     teamCrew: publicTeamCrew(db, day),
     teams: {
@@ -214,12 +228,31 @@ function workBegun(stop) {
 
 function applyTeamCrew(db, dayId, workflow) {
   const switches = switchesFor(db, dayId, workflow)
+  const siteMoves = movesFor(db, dayId, workflow)
   for (const stop of stopsFor(db, dayId, workflow)) {
     if (workBegun(stop)) continue
     const team = stop.team_no || 1
+    const previous = crewFor(db, stop.id)
     const members = new Map()
-    for (const row of teamCrewRows(db, dayId, workflow, team)) {
-      members.set(row.operator_id, { operatorId: row.operator_id, machineId: row.machine_id, releaseAt: null })
+    const baseSeats = previous.filter((seat) => seat.join_at == null)
+    if (baseSeats.length) {
+      for (const row of baseSeats) {
+        members.set(row.operator_id, {
+          operatorId: row.operator_id,
+          machineId: row.machine_id,
+          releaseAt: null,
+          joinAt: null,
+        })
+      }
+    } else {
+      for (const row of teamCrewRows(db, dayId, workflow, team)) {
+        members.set(row.operator_id, {
+          operatorId: row.operator_id,
+          machineId: row.machine_id,
+          releaseAt: null,
+          joinAt: null,
+        })
+      }
     }
     for (const change of switches) {
       const startedBefore = stop.window_start < change.at_minute
@@ -231,20 +264,33 @@ function applyTeamCrew(db, dayId, workflow) {
       }
       if (change.from_team === team && !startedBefore) members.delete(change.operator_id)
       if (change.to_team === team && (!startedBefore || joinsMidway)) {
-        members.set(change.operator_id, { operatorId: change.operator_id, machineId: change.machine_id, releaseAt: null })
+        const joinAt = joinsMidway && change.at_minute > stop.window_start ? change.at_minute : null
+        members.set(change.operator_id, {
+          operatorId: change.operator_id,
+          machineId: change.machine_id,
+          releaseAt: null,
+          joinAt,
+        })
       }
     }
-    const previous = crewFor(db, stop.id)
-    db.prepare('DELETE FROM crew WHERE stop_id = ?').run(stop.id)
-    let index = 1
-    for (const member of members.values()) {
-      const kept = previous.find((seat) => seat.operator_id === member.operatorId)
-      const machineId = member.machineId || kept?.machine_id || null
-      db.prepare('INSERT INTO crew (id, stop_id, operator_id, machine_id, sort_order, release_at) VALUES (?, ?, ?, ?, ?, ?)').run(
-        randomUUID(), stop.id, member.operatorId, machineId, index, member.releaseAt,
-      )
-      index += 1
+    for (const move of siteMoves) {
+      if (move.from_stop_id === stop.id) {
+        const member = members.get(move.operator_id)
+        if (member && (member.releaseAt == null || move.at_minute < member.releaseAt)) {
+          member.releaseAt = move.at_minute
+        }
+      }
+      if (move.to_stop_id === stop.id) {
+        const kept = previous.find((seat) => seat.operator_id === move.operator_id)
+        members.set(move.operator_id, {
+          operatorId: move.operator_id,
+          machineId: move.machine_id || kept?.machine_id || null,
+          releaseAt: null,
+          joinAt: move.at_minute > stop.window_start ? move.at_minute : null,
+        })
+      }
     }
+    writeStopCrew(db, stop.id, [...members.values()])
   }
 }
 
@@ -347,6 +393,7 @@ function handoffMinute(stop) {
 }
 
 function stepDuration(db, stop) {
+  if (stop.base_minutes != null && stop.base_minutes > 0) return stop.base_minutes
   if (stop.return_of) {
     const span = stop.window_end - stop.window_start
     if (span > 0) return span
@@ -374,11 +421,15 @@ function retimeFrom(db, dayId, workflow, fromSort, cursor, team = 1) {
       cursor = handoffMinute(stop)
       continue
     }
-    const duration = stepDuration(db, stop)
+    const seats = crewFor(db, stop.id)
+    const starters = seats.filter((seat) => seat.join_at == null)
+    const count = Math.max(1, starters.length || seats.length || 1)
+    const duration = scaledWallMinutes(stepDuration(db, stop), count)
     const releaseOffset = stop.release_at == null ? null : stop.release_at - stop.window_start
     const end = cursor + duration
     const release = releaseOffset == null ? null : cursor + releaseOffset
-    db.prepare('UPDATE stops SET window_start = ?, window_end = ?, release_at = ? WHERE id = ?').run(cursor, end, release, stop.id)
+    db.prepare('UPDATE stops SET window_start = ?, window_end = ?, release_at = ?, base_minutes = ? WHERE id = ?')
+      .run(cursor, end, release, stepDuration(db, stop), stop.id)
     cursor = release != null ? release : end
   }
 }
@@ -386,7 +437,217 @@ function retimeFrom(db, dayId, workflow, fromSort, cursor, team = 1) {
 function retimeWorkflow(db, dayId, workflow) {
   const start = readPlanStart(db, dayId, workflow)
   if (start == null) return
-  for (const team of teamNumbers(db, dayId, workflow)) retimeFrom(db, dayId, workflow, 0, start, team)
+  applyTeamCrew(db, dayId, workflow)
+  retimeByCrew(db, dayId, workflow, {
+    readPlanStart,
+    stopsFor,
+    presence,
+    stepDuration,
+    handoffMinute,
+    fallbackStart: FALLBACK_START_MINUTE,
+  })
+}
+
+function tryBumpStopTo(db, dayId, workflow, stopId, newStart) {
+  const stop = mustStop(db, stopId)
+  if (stop.started_at || !(stop.window_start > newStart)) return false
+  const duration = stop.window_end - stop.window_start
+  if (!(duration > 0)) return false
+  const releaseOffset = stop.release_at == null ? null : stop.release_at - stop.window_start
+  const snap = {
+    start: stop.window_start,
+    end: stop.window_end,
+    release: stop.release_at,
+    fixed: stop.fixed_start,
+  }
+  const newEnd = newStart + duration
+  let newRelease = releaseOffset == null ? null : newStart + releaseOffset
+  if (newRelease != null && newRelease <= newStart) newRelease = null
+  else if (newRelease != null && newRelease > newEnd) newRelease = newEnd
+  db.prepare('UPDATE stops SET window_start = ?, window_end = ?, release_at = ?, fixed_start = NULL WHERE id = ?')
+    .run(newStart, newEnd, newRelease, stop.id)
+  const blocked = operatorConflictsForStop(db, stop.id).length
+    || conflictMessage(db, dayId, workflow)
+    || machineConflictMessage(db, dayId)
+  if (blocked) {
+    db.prepare('UPDATE stops SET window_start = ?, window_end = ?, release_at = ?, fixed_start = ? WHERE id = ?')
+      .run(snap.start, snap.end, snap.release, snap.fixed, stop.id)
+    return false
+  }
+  return true
+}
+
+/** After a stop shortens, pull following stacked sites up only when that creates no conflicts. */
+function fillGapsAfterShorten(db, dayId, workflow, shortenedId, previousEnd) {
+  const shortened = db.prepare('SELECT * FROM stops WHERE id = ?').get(shortenedId)
+  if (!shortened || previousEnd == null) return
+  if (!(shortened.window_end < previousEnd)) return
+  const followers = stopsFor(db, dayId, workflow).filter((stop) => {
+    if (stop.id === shortenedId || stop.started_at) return false
+    return stop.window_start >= shortened.window_end && stop.window_start <= previousEnd
+  })
+  followers.sort((a, b) => a.window_start - b.window_start || a.sort_order - b.sort_order)
+  for (const stop of followers) {
+    tryBumpStopTo(db, dayId, workflow, stop.id, shortened.window_end)
+  }
+}
+
+function priorStopHoldingOperator(db, dayId, workflow, operatorId, dest, untilMinute) {
+  let best = null
+  for (const stop of stopsFor(db, dayId, workflow)) {
+    if (stop.id === dest.id) continue
+    const span = presence(db, stop, operatorId)
+    if (!span) continue
+    if (span.end <= untilMinute) continue
+    if (stop.sort_order >= dest.sort_order && stop.window_start >= dest.window_start) continue
+    if (!best || span.end > presence(db, best, operatorId)?.end) best = stop
+  }
+  return best
+}
+
+function ensureMoveWhenFinished(db, dayId, workflow, fromStop, toStop, operatorId, atMinute) {
+  if (!(fromStop.window_start < atMinute && atMinute <= fromStop.window_end)) return false
+  const seat = crewFor(db, fromStop.id).find((row) => row.operator_id === operatorId)
+  if (!seat) return false
+  db.prepare('DELETE FROM crew_moves WHERE day_id = ? AND workflow = ? AND operator_id = ? AND from_stop_id = ?').run(
+    dayId, workflow, operatorId, fromStop.id,
+  )
+  db.prepare(`INSERT INTO crew_moves (id, day_id, workflow, operator_id, from_stop_id, to_stop_id, at_minute, machine_id)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(
+    randomUUID(), dayId, workflow, operatorId, fromStop.id, toStop.id, atMinute, seat.machine_id,
+  )
+  return true
+}
+
+/**
+ * Work-done wall end for a stop. Leave events after the work would finish are ignored so a
+ * planned Leave-at cannot keep the calculated end stuck once crew shortens the site.
+ */
+function naturalEndAfterShorten(db, stop, previousEnd = null) {
+  const seats = crewFor(db, stop.id)
+  const starters = starterSeats(seats)
+  const base = stop.base_minutes != null && stop.base_minutes > 0
+    ? stop.base_minutes
+    : stepDuration(db, stop)
+  const start = stop.window_start
+  const events = crewEvents(seats, start)
+  // First pass: end with all events (mid-slice completion ignores trailing leaves).
+  const withLeaves = wallEndFromEvents(base, start, Math.max(1, starters.length || 1), events)
+  // Also drop leaves at/after previousEnd or after the work-done end so pull-up can run.
+  const cutoff = previousEnd == null ? withLeaves : Math.min(previousEnd, withLeaves)
+  const trimmed = events.filter((event) => !(event.delta < 0 && event.at >= cutoff))
+  return wallEndFromEvents(base, start, Math.max(1, starters.length || 1), trimmed)
+}
+
+/**
+ * When crew changes shorten a stop:
+ * 1) Pull Leave-at / planned leave+join up to the new end when they sat at/after the old end (or past the new end).
+ * 2) Pull destination start up to that leave when conflict-free for the early arriver.
+ * 3) Other destination crew still busy on a prior site get move-when-finished at that prior end.
+ * 4) Early Leave-at still before the new end is left alone.
+ */
+function afterStopShortened(db, dayId, workflow, shortenedId, previousEnd) {
+  const shortened = db.prepare('SELECT * FROM stops WHERE id = ?').get(shortenedId)
+  if (!shortened || previousEnd == null) return
+  const naturalEnd = naturalEndAfterShorten(db, shortened, previousEnd)
+  if (!(naturalEnd < previousEnd)) {
+    if (shortened.window_end < previousEnd) fillGapsAfterShorten(db, dayId, workflow, shortenedId, previousEnd)
+    return
+  }
+  const newEnd = naturalEnd
+
+  if (shortened.release_at != null && shortened.release_at > newEnd) {
+    db.prepare('UPDATE stops SET release_at = ? WHERE id = ?').run(newEnd, shortened.id)
+  }
+
+  const destIds = new Set()
+  for (const move of movesFor(db, dayId, workflow)) {
+    if (move.from_stop_id !== shortenedId) continue
+    // Early leave still before the new work-done end stays; leave at/after old end or past new end pulls up.
+    const stayEarly = move.at_minute < previousEnd && move.at_minute <= newEnd
+    if (!stayEarly || move.at_minute > newEnd) {
+      if (move.at_minute !== newEnd) {
+        db.prepare('UPDATE crew_moves SET at_minute = ? WHERE id = ?').run(newEnd, move.id)
+      }
+      if (move.to_stop_id) destIds.add(move.to_stop_id)
+    } else if (move.to_stop_id && move.at_minute === newEnd) {
+      // Leave lands exactly on the new end (e.g. mid-site move that shortened the stop).
+      destIds.add(move.to_stop_id)
+    }
+  }
+
+  applyTeamCrew(db, dayId, workflow)
+  retimeWorkflow(db, dayId, workflow)
+
+  const leaveAt = db.prepare('SELECT window_end FROM stops WHERE id = ?').get(shortenedId)?.window_end ?? newEnd
+
+  for (const destId of destIds) {
+    pullDestinationForEarlyArrival(db, dayId, workflow, shortenedId, destId, leaveAt)
+  }
+
+  fillGapsAfterShorten(db, dayId, workflow, shortenedId, previousEnd)
+}
+
+function pullDestinationForEarlyArrival(db, dayId, workflow, fromStopId, destId, leaveAt) {
+  const dest = db.prepare('SELECT * FROM stops WHERE id = ?').get(destId)
+  if (!dest || dest.started_at) return
+  if (!(dest.window_start > leaveAt)) return
+
+  const snap = {
+    start: dest.window_start,
+    end: dest.window_end,
+    release: dest.release_at,
+    fixed: dest.fixed_start,
+  }
+  const addedMoves = []
+
+  for (const seat of crewFor(db, dest.id)) {
+    if (seat.join_at != null) continue
+    const inbound = movesFor(db, dayId, workflow).find(
+      (move) => move.to_stop_id === destId && move.operator_id === seat.operator_id,
+    )
+    if (inbound && inbound.from_stop_id === fromStopId) continue
+
+    const busy = operatorBusyUntil(db, dayId, workflow, seat.operator_id, {
+      beforeSort: dest.sort_order,
+      ignoreStopId: dest.id,
+      stopsFor,
+      presence,
+    })
+    if (busy == null || busy <= leaveAt) continue
+
+    const prior = priorStopHoldingOperator(db, dayId, workflow, seat.operator_id, dest, leaveAt)
+      || stopsFor(db, dayId, workflow).find((stop) => {
+        if (stop.id === dest.id) return false
+        const span = presence(db, stop, seat.operator_id)
+        return span && span.end === busy
+      })
+    if (!prior) continue
+    const freeAt = handoffMinute(prior)
+    if (freeAt <= leaveAt) continue
+    if (ensureMoveWhenFinished(db, dayId, workflow, prior, dest, seat.operator_id, freeAt)) {
+      addedMoves.push({ operatorId: seat.operator_id, fromStopId: prior.id })
+    }
+  }
+
+  applyTeamCrew(db, dayId, workflow)
+  db.prepare('UPDATE stops SET window_start = ?, fixed_start = ? WHERE id = ?').run(leaveAt, leaveAt, dest.id)
+  retimeWorkflow(db, dayId, workflow)
+
+  const blocked = operatorConflictsForStop(db, dest.id).length
+    || conflictMessage(db, dayId, workflow)
+    || machineConflictMessage(db, dayId)
+  if (!blocked) return
+
+  for (const item of addedMoves) {
+    db.prepare('DELETE FROM crew_moves WHERE day_id = ? AND workflow = ? AND operator_id = ? AND from_stop_id = ? AND to_stop_id = ?').run(
+      dayId, workflow, item.operatorId, item.fromStopId, dest.id,
+    )
+  }
+  db.prepare('UPDATE stops SET window_start = ?, window_end = ?, release_at = ?, fixed_start = ? WHERE id = ?')
+    .run(snap.start, snap.end, snap.release, snap.fixed, dest.id)
+  applyTeamCrew(db, dayId, workflow)
+  retimeWorkflow(db, dayId, workflow)
 }
 
 function crewFor(db, stopId) {
@@ -415,6 +676,15 @@ export function publicStop(db, stop, settings = getSettings(db)) {
     windowStart: formatTime(stop.window_start),
     windowEnd: formatTime(stop.window_end),
     windowLabel: `${labelTime(stop.window_start)}–${labelTime(stop.window_end)}`,
+    windowStartMinute: stop.window_start,
+    windowEndMinute: stop.window_end,
+    baseMinutes: stop.base_minutes != null && stop.base_minutes > 0
+      ? stop.base_minutes
+      : (knownDuration(stop.workflow, site, {
+        load: stop.load_minutes,
+        travel: stop.travel_minutes,
+        unload: stop.unload_minutes,
+      }) || Math.max(0, stop.window_end - stop.window_start)),
     releaseAt: formatTime(stop.release_at),
     releaseLabel: stop.release_at == null ? '' : labelTime(stop.release_at),
     status: stop.status,
@@ -446,8 +716,16 @@ export function publicStop(db, stop, settings = getSettings(db)) {
     crew: crewFor(db, stop.id).map((seat) => {
       const team = stop.team_no || 1
       const switches = switchesFor(db, stop.day_id, stop.workflow).filter((change) => change.operator_id === seat.operator_id && change.from_team === team)
-      const owned = switches.find((change) => stop.window_start < change.at_minute && change.at_minute <= stop.window_end)
-      const later = !owned && switches.some((change) => change.at_minute > stop.window_end)
+      const ownedSwitch = switches.find((change) => stop.window_start < change.at_minute && change.at_minute <= stop.window_end)
+      const siteMoves = movesFor(db, stop.day_id, stop.workflow).filter((move) => move.operator_id === seat.operator_id)
+      const leavingMove = siteMoves.find((move) => move.from_stop_id === stop.id && stop.window_start < move.at_minute && move.at_minute <= stop.window_end)
+      const joiningMove = siteMoves.find((move) => move.to_stop_id === stop.id && stop.window_start <= move.at_minute && move.at_minute < stop.window_end)
+      const owned = leavingMove || ownedSwitch
+      const later = !owned && (
+        switches.some((change) => change.at_minute > stop.window_end)
+        || siteMoves.some((move) => move.from_stop_id === stop.id && move.at_minute > stop.window_end)
+      )
+      const leaveAt = leavingMove?.at_minute ?? ownedSwitch?.at_minute ?? seat.release_at
       return {
         id: seat.id,
         operatorId: seat.operator_id,
@@ -456,10 +734,18 @@ export function publicStop(db, stop, settings = getSettings(db)) {
         machineId: seat.machine_id || '',
         machineCode: seat.machine_code || '',
         machineType: seat.machine_type || '',
-        releaseAt: owned ? formatTime(owned.at_minute) : '',
-        releaseLabel: owned ? labelTime(owned.at_minute) : '',
-        switchTo: owned ? owned.to_team : '',
-        switchId: owned ? owned.id : '',
+        joinAt: seat.join_at != null ? formatTime(seat.join_at) : (joiningMove ? formatTime(joiningMove.at_minute) : ''),
+        joinLabel: seat.join_at != null ? labelTime(seat.join_at) : (joiningMove ? labelTime(joiningMove.at_minute) : ''),
+        releaseAt: leaveAt != null ? formatTime(leaveAt) : '',
+        releaseLabel: leaveAt != null ? labelTime(leaveAt) : '',
+        switchTo: ownedSwitch ? ownedSwitch.to_team : '',
+        switchId: ownedSwitch ? ownedSwitch.id : '',
+        moveId: leavingMove?.id || joiningMove?.id || '',
+        joinMoveId: joiningMove?.id || '',
+        leaveMoveId: leavingMove?.id || '',
+        moveToStopId: leavingMove?.to_stop_id || '',
+        leaving: Boolean(leavingMove || (leaveAt != null && leaveAt < stop.window_end)),
+        joining: Boolean(joiningMove || (seat.join_at != null && seat.join_at > stop.window_start)),
         hideSwitch: later,
         closedAt: seat.closed_at || '',
       }
@@ -489,8 +775,12 @@ export function pairingWarning(db, operatorIds) {
 
 export function choices(db, { date, shift, workflow, windowStart, windowEnd, releaseAt, ignoreStopId }) {
   const start = parseTime(windowStart)
-  const end = parseTime(windowEnd)
-  if (start == null || end == null || end <= start) throw new HttpError(400, 'Enter a start and an end.')
+  let end = parseTime(windowEnd)
+  // Only missing times are invalid here. Overnight wraps and equal clocks from crew
+  // scaling must not block operator picking — createStop retimes from crew anyway.
+  if (start == null || end == null) throw new HttpError(400, 'Enter a start and an end.')
+  if (end < start) end += 24 * 60
+  if (end <= start) end = start + 1
   const release = parseTime(releaseAt)
   const day = findDay(db, date, shift)
   const stops = day ? stopsFor(db, day.id).filter((stop) => stop.id !== ignoreStopId) : []
@@ -616,56 +906,82 @@ export function createStop(db, input) {
       throw new HttpError(400, 'Enter the travel time and the load and unload buffers.')
     }
   }
-  const duration = knownDuration(workflow.id, site, { load, travel, unload })
-  if (duration <= 0) throw new HttpError(400, 'The end time has to be after the start.')
+  const base = knownDuration(workflow.id, site, { load, travel, unload })
+  if (base <= 0) throw new HttpError(400, 'The end time has to be after the start.')
   const releaseAt = parseTime(input.releaseAt)
   if (input.releaseAt && releaseAt == null) throw new HttpError(400, 'Enter the leave time as HH:MM.')
-  const operatorIds = [...new Set(input.operatorIds || [])]
+  const day = ensureDay(db, input.date, input.shift)
+  const team = teamOf(input.team || 1)
+  const operatorIds = inheritOperatorIds(db, day.id, workflow.id, input.operatorIds, {
+    stopsFor,
+    crewFor,
+    teamCrewRows,
+    team,
+  })
+  if (!operatorIds.length) throw new HttpError(400, 'Choose operators for this site.')
   const settings = getSettings(db)
   const machines = input.machines || {}
   if (!settings.machineAssignment) {
     for (const id of operatorIds) machines[id] = null
   }
-  const day = ensureDay(db, input.date, input.shift)
-  const team = teamOf(input.team)
-  const crewReady = teamCrewRows(db, day.id, workflow.id, team).length > 0
-  if (!crewReady && !operatorIds.length) throw new HttpError(400, 'Choose a crew for this team.')
   if (stopsFor(db, day.id, workflow.id).some((stop) => stop.site_id === site.id && workflow.id !== 'hauling')) {
     throw new HttpError(400, `${site.name} is already on this ${workflow.label.toLowerCase()} plan.`)
   }
   const stopId = randomUUID()
-  const existingStops = stopsOnTeam(db, day.id, workflow.id, team)
+  const existingStops = stopsFor(db, day.id, workflow.id)
   const sort = existingStops.reduce((max, stop) => Math.max(max, stop.sort_order), 0) + 1
-  const previous = existingStops[existingStops.length - 1]
-  let start = previous ? handoffMinute(previous) : readPlanStart(db, day.id, workflow.id)
-  if (!previous && start == null) start = site.window_start != null ? site.window_start : submittedStart
+  const wall = scaledWallMinutes(base, operatorIds.length)
+  let start = readPlanStart(db, day.id, workflow.id)
+  if (start == null) start = site.window_start != null ? site.window_start : submittedStart
   if (start == null) start = FALLBACK_START_MINUTE
+  const resolutions = Array.isArray(input.resolutions) ? input.resolutions : []
   db.exec('BEGIN')
   try {
     ensureTeam(db, day.id, workflow.id, team)
-    if (!previous && readPlanStart(db, day.id, workflow.id) == null) writePlanStart(db, day.id, workflow.id, start)
-    db.prepare(`INSERT INTO stops
-      (id, day_id, workflow, site_id, from_site_id, sort_order, team_no, window_start, window_end, release_at, status, travel_minutes, load_minutes, unload_minutes, overrun_minutes)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'planned', ?, ?, ?, 0)`).run(
-      stopId, day.id, workflow.id, site.id, null, sort, team, start, start + duration, releaseAt, travel, load, unload,
-    )
-    if (!crewReady) {
-      for (const operatorId of operatorIds) {
-        const operator = db.prepare('SELECT * FROM operators WHERE id = ? AND active = 1').get(operatorId)
-        if (!operator) throw new HttpError(400, 'That operator is not on the crew list.')
-        const machineId = machines[operatorId] || null
-        if (machineId) assertMachineFits(db, machineId, workflow.id)
-      }
-      assertStartingCrewFree(db, day.id, workflow.id, team, operatorIds)
-      writeTeamCrew(db, day.id, workflow.id, team, operatorIds.map((operatorId) => ({ operatorId, machineId: machines[operatorId] || null })))
+    if (readPlanStart(db, day.id, workflow.id) == null) writePlanStart(db, day.id, workflow.id, start)
+    for (const operatorId of operatorIds) {
+      const operator = db.prepare('SELECT * FROM operators WHERE id = ? AND active = 1').get(operatorId)
+      if (!operator) throw new HttpError(400, 'That operator is not on the crew list.')
+      const machineId = machines[operatorId] || null
+      if (machineId) assertMachineFits(db, machineId, workflow.id)
     }
-    if (readPlanStart(db, day.id, workflow.id) != null) retimeWorkflow(db, day.id, workflow.id)
-    else retimeFrom(db, day.id, workflow.id, sort, start, team)
+    if (!teamCrewRows(db, day.id, workflow.id, team).length) {
+      assertStartingCrewFree(db, day.id, workflow.id, team, operatorIds)
+      writeTeamCrew(db, day.id, workflow.id, team, operatorIds.map((operatorId) => ({
+        operatorId,
+        machineId: machines[operatorId] || null,
+      })))
+    }
+    db.prepare(`INSERT INTO stops
+      (id, day_id, workflow, site_id, from_site_id, sort_order, team_no, window_start, window_end, release_at, base_minutes, status, travel_minutes, load_minutes, unload_minutes, overrun_minutes)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'planned', ?, ?, ?, 0)`).run(
+      stopId, day.id, workflow.id, site.id, null, sort, team, start, start + wall, releaseAt, base, travel, load, unload,
+    )
+    writeStopCrew(db, stopId, operatorIds.map((operatorId) => ({
+      operatorId,
+      machineId: machines[operatorId] || null,
+      joinAt: null,
+      releaseAt: null,
+    })))
+    retimeWorkflow(db, day.id, workflow.id)
+    if (resolutions.length) {
+      const current = db.prepare('SELECT * FROM stops WHERE id = ?').get(stopId)
+      applyOverlapResolutions(db, current, resolutions)
+      applyTeamCrew(db, day.id, workflow.id)
+      retimeWorkflow(db, day.id, workflow.id)
+      applyTeamCrew(db, day.id, workflow.id)
+      for (const stop of stopsFor(db, day.id, workflow.id)) syncIncompleteStatus(db, stop.id)
+    }
     if (day.trigger_result === 'go') {
       const placed = db.prepare('SELECT window_start FROM stops WHERE id = ?').get(stopId)
       db.prepare(`UPDATE stops SET status = 'go', released_start = ? WHERE id = ?`).run(placed.window_start, stopId)
     }
-    applyTeamCrew(db, day.id, workflow.id)
+    const machineMessage = machineConflictMessage(db, day.id)
+    if (machineMessage) throw new HttpError(400, machineMessage)
+    const conflicts = operatorConflictsForStop(db, stopId)
+    if (conflicts.length) {
+      throw new HttpError(409, 'Some operators are busy in that window.', { conflicts })
+    }
     assertNotOnAnotherPlan(db, day.id, workflow.id, crewFor(db, stopId).map((seat) => seat.operator_id))
     const message = conflictMessage(db, day.id, workflow.id)
     if (message) throw new HttpError(400, message)
@@ -690,8 +1006,6 @@ export function updateStop(db, id, input) {
   let travel = existing.travel_minutes
   let load = existing.load_minutes
   let unload = existing.unload_minutes
-  let fromSiteId = null
-  let duration = knownDuration(existing.workflow, site)
   if (workflow.id === 'hauling') {
     travel = Number(input.travelMinutes)
     load = Number(input.loadMinutes)
@@ -699,27 +1013,48 @@ export function updateStop(db, id, input) {
     if (![travel, load, unload].every((value) => Number.isFinite(value) && value >= 0)) {
       throw new HttpError(400, 'Enter the travel time and the load and unload buffers.')
     }
-    duration = knownDuration(workflow.id, site, { load, travel, unload })
   }
-  const submittedEnd = parseTime(input.windowEnd)
-  if (submittedEnd != null) {
-    if (submittedEnd <= existing.window_start) throw new HttpError(400, 'The end time has to be after the start.')
-    duration = submittedEnd - existing.window_start
-  }
-  if (duration <= 0) throw new HttpError(400, 'The end time has to be after the start.')
+  const submittedStart = parseTime(input.windowStart)
+  const submittedBase = input.baseMinutes == null || input.baseMinutes === '' ? null : Number(input.baseMinutes)
+  const seats = crewFor(db, existing.id)
+  const starters = starterSeats(seats)
+  const start = submittedStart != null ? submittedStart : existing.window_start
+  let base = knownDuration(workflow.id, site, { load, travel, unload })
+  if (existing.base_minutes != null && existing.base_minutes > 0) base = existing.base_minutes
+  if (Number.isFinite(submittedBase) && submittedBase > 0) base = Math.round(submittedBase)
+  // Wall end is derived from single-operator base + crew over time. Never rewrite base from an end clock.
+  const end = wallEndFromEvents(base, start, Math.max(1, starters.length || 1), crewEvents(seats, start))
+  const wall = end - start
+  if (wall <= 0 || !(base > 0)) throw new HttpError(400, 'The end time has to be after the start.')
   const releaseAt = input.releaseAt ? parseTime(input.releaseAt) : null
   if (input.releaseAt && releaseAt == null) throw new HttpError(400, 'Enter the leave time as HH:MM.')
+  const pinStart = submittedStart != null || submittedBase != null || existing.fixed_start != null
+  const fixedStart = pinStart ? start : null
+  const resolutions = Array.isArray(input.resolutions) ? input.resolutions : []
+  const previousEnd = existing.window_end
   db.exec('BEGIN')
   try {
-    db.prepare(`UPDATE stops SET from_site_id = ?, window_end = ?, release_at = ?, travel_minutes = ?, load_minutes = ?, unload_minutes = ? WHERE id = ?`).run(
-      fromSiteId, existing.window_start + duration, releaseAt, travel, load, unload, existing.id,
+    db.prepare(`UPDATE stops SET from_site_id = ?, window_start = ?, window_end = ?, release_at = ?, base_minutes = ?, fixed_start = ?, travel_minutes = ?, load_minutes = ?, unload_minutes = ? WHERE id = ?`).run(
+      null, start, end, releaseAt, base, fixedStart, travel, load, unload, existing.id,
     )
+    const first = stopsFor(db, day.id, existing.workflow)[0]
+    if (first?.id === existing.id) writePlanStart(db, day.id, existing.workflow, start)
     ensurePlanStart(db, day.id, existing.workflow)
-    const fresh = mustStop(db, existing.id)
-    retimeFrom(db, day.id, existing.workflow, fresh.sort_order + 1, handoffMinute(fresh), fresh.team_no || 1)
+    const current = db.prepare('SELECT * FROM stops WHERE id = ?').get(existing.id)
+    if (resolutions.length) applyOverlapResolutions(db, current, resolutions)
     applyTeamCrew(db, day.id, existing.workflow)
-    const message = conflictMessage(db, day.id, existing.workflow)
-    if (message) throw new HttpError(400, message)
+    retimeWorkflow(db, day.id, existing.workflow)
+    applyTeamCrew(db, day.id, existing.workflow)
+    afterStopShortened(db, day.id, existing.workflow, existing.id, previousEnd)
+    for (const stop of stopsFor(db, day.id, existing.workflow)) syncIncompleteStatus(db, stop.id)
+    const machineMessage = machineConflictMessage(db, day.id)
+    if (machineMessage) throw new HttpError(400, machineMessage)
+    const conflicts = operatorConflictsForStop(db, existing.id)
+    if (conflicts.length) {
+      throw new HttpError(409, 'Some operators are busy in that window.', { conflicts })
+    }
+    const cross = conflictMessage(db, day.id, existing.workflow)
+    if (cross) throw new HttpError(400, cross)
     db.exec('COMMIT')
   } catch (error) {
     db.exec('ROLLBACK')
@@ -754,9 +1089,14 @@ function presence(db, stop, operatorId) {
   const seat = crewFor(db, stop.id).find((item) => item.operator_id === operatorId)
   if (!seat) return null
   let start = stop.window_start
+  if (seat.join_at != null) start = Math.max(start, seat.join_at)
   for (const change of switchesFor(db, stop.day_id, stop.workflow)) {
     if (change.operator_id !== operatorId || change.to_team !== (stop.team_no || 1)) continue
     if (stop.window_start < change.at_minute && change.at_minute < stop.window_end) start = Math.max(start, change.at_minute)
+  }
+  for (const move of movesFor(db, stop.day_id, stop.workflow)) {
+    if (move.operator_id !== operatorId || move.to_stop_id !== stop.id) continue
+    if (stop.window_start < move.at_minute && move.at_minute < stop.window_end) start = Math.max(start, move.at_minute)
   }
   let end = stop.window_end
   if (stop.release_at != null) end = Math.min(end, stop.release_at)
@@ -844,6 +1184,231 @@ export function conflictMessage(db, dayId, editingWorkflow = '') {
   return ''
 }
 
+function machineConflictMessage(db, dayId) {
+  const stops = stopsFor(db, dayId)
+  for (let i = 0; i < stops.length; i += 1) {
+    for (let j = i + 1; j < stops.length; j += 1) {
+      const a = stops[i]
+      const b = stops[j]
+      if (!rangesOverlap(span(a), span(b))) continue
+      const seatsA = crewFor(db, a.id)
+      const seatsB = crewFor(db, b.id)
+      for (const seat of seatsA) {
+        if (!seat.machine_id || seat.machine_type === 'sander') continue
+        if (!seatsB.some((item) => item.machine_id === seat.machine_id)) continue
+        const left = presence(db, a, seat.operator_id)
+        const rightSeat = seatsB.find((item) => item.machine_id === seat.machine_id)
+        const right = rightSeat ? presence(db, b, rightSeat.operator_id) : null
+        if (!left || !right || left.machineId !== right.machineId || !timesOverlap(left, right)) continue
+        const where = siteName(db, left.start <= right.start ? b.site_id : a.site_id)
+        return `${seat.machine_code} is already on ${where} in that window.`
+      }
+    }
+  }
+  return ''
+}
+
+function freePortionsInWindow(targetPresence, otherPresence) {
+  const freeBefore = otherPresence.start > targetPresence.start
+    ? Math.min(otherPresence.start, targetPresence.end) - targetPresence.start
+    : 0
+  const freeAfter = otherPresence.end < targetPresence.end
+    ? targetPresence.end - Math.max(otherPresence.end, targetPresence.start)
+    : 0
+  return {
+    freeBeforeMinutes: Math.max(0, freeBefore),
+    freeAfterMinutes: Math.max(0, freeAfter),
+    leaveForOtherAt: otherPresence.start,
+    returnAt: otherPresence.end,
+  }
+}
+
+export function operatorConflictsForStop(db, stopId) {
+  const current = mustStop(db, stopId)
+  const conflicts = []
+  const seen = new Set()
+  for (const other of stopsFor(db, current.day_id)) {
+    if (other.id === current.id) continue
+    if (current.workflow === 'sanding' && other.workflow === 'sanding') continue
+    if (!rangesOverlap(span(current), span(other))) continue
+    const seatsCurrent = crewFor(db, current.id)
+    const seatsOther = crewFor(db, other.id)
+    for (const seat of seatsCurrent) {
+      if (!seatsOther.some((item) => item.operator_id === seat.operator_id)) continue
+      const left = presence(db, current, seat.operator_id)
+      const right = presence(db, other, seat.operator_id)
+      if (!left || !right || !timesOverlap(left, right)) continue
+      const key = `${seat.operator_id}:${other.id}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      const portions = freePortionsInWindow(left, right)
+      const fullyBusy = portions.freeBeforeMinutes <= 0 && portions.freeAfterMinutes <= 0
+      const sameWorkflow = other.workflow === current.workflow
+      const moveAt = Math.max(left.start, right.start)
+      conflicts.push({
+        operatorId: seat.operator_id,
+        operatorLabel: seat.operator_label,
+        currentStopId: current.id,
+        currentSiteName: siteName(db, current.site_id),
+        currentWindowStart: formatTime(current.window_start),
+        currentWindowEnd: formatTime(current.window_end),
+        otherStopId: other.id,
+        otherSiteName: siteName(db, other.site_id),
+        otherWorkflow: other.workflow,
+        otherWindowStart: formatTime(other.window_start),
+        otherWindowEnd: formatTime(other.window_end),
+        moveAt: formatTime(moveAt),
+        moveAtOtherEnd: formatTime(right.end),
+        leaveForOtherAt: formatTime(portions.leaveForOtherAt),
+        returnAt: formatTime(portions.returnAt),
+        freeBeforeMinutes: portions.freeBeforeMinutes,
+        freeAfterMinutes: portions.freeAfterMinutes,
+        fullyBusy,
+        canServeBefore: sameWorkflow && !fullyBusy && portions.freeBeforeMinutes > 0,
+        canServeAfter: sameWorkflow && !fullyBusy && portions.freeAfterMinutes > 0,
+        sameWorkflow,
+      })
+    }
+  }
+  return conflicts
+}
+
+const EMPTY_SITE_CREW = 'Keep at least one operator on the site. Finish or remove the site instead of leaving it empty.'
+
+function operatorMinutesDelivered(stop, seats) {
+  let total = 0
+  for (const seat of seats || []) {
+    const join = seat.join_at == null ? stop.window_start : seat.join_at
+    const leave = seat.release_at == null ? stop.window_end : seat.release_at
+    total += Math.max(0, Math.min(leave, stop.window_end) - Math.max(join, stop.window_start))
+  }
+  return total
+}
+
+function syncIncompleteStatus(db, stopId) {
+  const stop = mustStop(db, stopId)
+  if (workBegun(stop)) return
+  if (stop.status === 'hold' || stop.status === 'done') return
+  const seats = crewFor(db, stopId)
+  const base = stop.base_minutes != null && stop.base_minutes > 0
+    ? stop.base_minutes
+    : Math.max(0, stop.window_end - stop.window_start)
+  const incomplete = base > 0 && operatorMinutesDelivered(stop, seats) + 0.5 < base
+  const day = db.prepare('SELECT * FROM days WHERE id = ?').get(stop.day_id)
+  const ready = day?.trigger_result === 'go' ? 'go' : 'planned'
+  if (incomplete && stop.status !== 'incomplete') {
+    db.prepare(`UPDATE stops SET status = 'incomplete' WHERE id = ?`).run(stopId)
+  } else if (!incomplete && stop.status === 'incomplete') {
+    db.prepare(`UPDATE stops SET status = ? WHERE id = ?`).run(ready, stopId)
+  }
+}
+
+function writeCrewWithoutOperator(db, stopId, operatorId) {
+  const seats = crewFor(db, stopId)
+  if (!seats.some((seat) => seat.operator_id === operatorId)) {
+    throw new HttpError(400, 'That operator is not on this site.')
+  }
+  const remaining = seats.filter((seat) => seat.operator_id !== operatorId)
+  if (!remaining.some((seat) => seat.join_at == null)) {
+    throw new HttpError(400, EMPTY_SITE_CREW)
+  }
+  db.prepare('DELETE FROM crew_moves WHERE operator_id = ? AND (from_stop_id = ? OR to_stop_id = ?)').run(
+    operatorId, stopId, stopId,
+  )
+  writeStopCrew(db, stopId, remaining.map((seat) => ({
+    operatorId: seat.operator_id,
+    machineId: seat.machine_id,
+    joinAt: seat.join_at,
+    releaseAt: seat.release_at,
+  })))
+}
+
+function writeCrewMove(db, fromStop, toStopId, operatorId, machineId, when) {
+  db.prepare('DELETE FROM crew_moves WHERE day_id = ? AND workflow = ? AND operator_id = ? AND from_stop_id = ?').run(
+    fromStop.day_id, fromStop.workflow, operatorId, fromStop.id,
+  )
+  db.prepare(`INSERT INTO crew_moves (id, day_id, workflow, operator_id, from_stop_id, to_stop_id, at_minute, machine_id)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(
+    randomUUID(), fromStop.day_id, fromStop.workflow, operatorId, fromStop.id, toStopId, when, machineId,
+  )
+}
+
+function applyOverlapResolutions(db, current, resolutions = []) {
+  for (const item of resolutions) {
+    const operatorId = item.operatorId
+    const action = item.action
+    if (!operatorId || !action) throw new HttpError(400, 'Choose what to do for each busy operator.')
+    if (action === 'remove-current') {
+      writeCrewWithoutOperator(db, current.id, operatorId)
+      continue
+    }
+    const otherId = item.otherStopId
+    if (!otherId) throw new HttpError(400, 'Pick the other site for that operator.')
+    const other = mustStop(db, otherId)
+    if (other.day_id !== current.day_id) throw new HttpError(400, 'Pick a site on this plan.')
+    if (action === 'remove-other') {
+      writeCrewWithoutOperator(db, other.id, operatorId)
+      continue
+    }
+    if (action === 'move' || action === 'move-other-end' || action === 'serve-after') {
+      if (other.workflow !== current.workflow) {
+        throw new HttpError(400, 'Moves only work between sites on the same plan.')
+      }
+      if (workBegun(other)) throw new HttpError(400, 'Work has already begun on that site.')
+      const seat = crewFor(db, other.id).find((row) => row.operator_id === operatorId)
+      if (!seat) throw new HttpError(400, 'That operator is not on the other site.')
+      const currentPresence = presence(db, current, operatorId)
+      const otherPresence = presence(db, other, operatorId)
+      if (currentPresence && otherPresence) {
+        const portions = freePortionsInWindow(currentPresence, otherPresence)
+        if (portions.freeBeforeMinutes <= 0 && portions.freeAfterMinutes <= 0) {
+          throw new HttpError(400, 'No free time in this window to schedule a move.')
+        }
+        if ((action === 'serve-after' || action === 'move-other-end') && portions.freeAfterMinutes <= 0) {
+          throw new HttpError(400, 'No free time after the other site in this window.')
+        }
+      }
+      const when = action === 'move-other-end' || action === 'serve-after'
+        ? (parseTime(item.at) ?? otherPresence?.end ?? other.window_end)
+        : (parseTime(item.at) ?? current.window_start)
+      if (!(other.window_start < when && when <= other.window_end)) {
+        throw new HttpError(400, 'Pick a leave time during the other site.')
+      }
+      writeCrewMove(db, other, current.id, operatorId, seat.machine_id, when)
+      continue
+    }
+    if (action === 'serve-before') {
+      if (other.workflow !== current.workflow) {
+        throw new HttpError(400, 'Moves only work between sites on the same plan.')
+      }
+      if (workBegun(other) || workBegun(current)) {
+        throw new HttpError(400, 'Work has already begun on that site.')
+      }
+      const currentSeat = crewFor(db, current.id).find((row) => row.operator_id === operatorId)
+      if (!currentSeat) throw new HttpError(400, 'That operator is not on this site.')
+      if (!crewFor(db, other.id).some((row) => row.operator_id === operatorId)) {
+        throw new HttpError(400, 'That operator is not on the other site.')
+      }
+      const currentPresence = presence(db, current, operatorId)
+      const otherPresence = presence(db, other, operatorId)
+      if (currentPresence && otherPresence) {
+        const portions = freePortionsInWindow(currentPresence, otherPresence)
+        if (portions.freeBeforeMinutes <= 0) {
+          throw new HttpError(400, 'No free time before the other site in this window.')
+        }
+      }
+      const leaveAt = parseTime(item.at) ?? otherPresence?.start ?? other.window_start
+      if (!(current.window_start < leaveAt && leaveAt <= current.window_end)) {
+        throw new HttpError(400, 'Pick a leave time during this site.')
+      }
+      // Work this site for the free start, then continue the original assignment.
+      writeCrewMove(db, current, other.id, operatorId, currentSeat.machine_id, leaveAt)
+      continue
+    }
+    throw new HttpError(400, 'Choose remove or move for each busy operator.')
+  }
+}
+
 export function moveStop(db, stopId, direction) {
   const stop = mustStop(db, stopId)
   const day = db.prepare('SELECT * FROM days WHERE id = ?').get(stop.day_id)
@@ -858,8 +1423,8 @@ export function moveStop(db, stopId, direction) {
   db.exec('BEGIN')
   try {
     ensurePlanStart(db, stop.day_id, stop.workflow)
-    db.prepare('UPDATE stops SET sort_order = ? WHERE id = ?').run(other.sort_order, stop.id)
-    db.prepare('UPDATE stops SET sort_order = ? WHERE id = ?').run(stop.sort_order, other.id)
+    db.prepare('UPDATE stops SET sort_order = ?, fixed_start = NULL WHERE id = ?').run(other.sort_order, stop.id)
+    db.prepare('UPDATE stops SET sort_order = ?, fixed_start = NULL WHERE id = ?').run(stop.sort_order, other.id)
     retimeWorkflow(db, stop.day_id, stop.workflow)
     rememberTeamCrew(db, stop.day_id, stop.workflow)
     applyTeamCrew(db, stop.day_id, stop.workflow)
@@ -869,8 +1434,8 @@ export function moveStop(db, stopId, direction) {
   } catch (error) {
     db.exec('ROLLBACK')
     for (const item of snapshot) {
-      db.prepare('UPDATE stops SET window_start = ?, window_end = ?, release_at = ?, sort_order = ? WHERE id = ?').run(
-        item.window_start, item.window_end, item.release_at, item.sort_order, item.id,
+      db.prepare('UPDATE stops SET window_start = ?, window_end = ?, release_at = ?, sort_order = ?, fixed_start = ? WHERE id = ?').run(
+        item.window_start, item.window_end, item.release_at, item.sort_order, item.fixed_start ?? null, item.id,
       )
     }
     if (startSnapshot == null) db.prepare('DELETE FROM plan_starts WHERE day_id = ? AND workflow = ?').run(stop.day_id, stop.workflow)
@@ -897,10 +1462,10 @@ export function removeStop(db, stopId) {
   if (workBegun(stop)) throw new HttpError(400, 'Work has already begun on that site.')
   const day = db.prepare('SELECT * FROM days WHERE id = ?').get(stop.day_id)
   ensurePlanStart(db, stop.day_id, stop.workflow)
+  db.prepare('DELETE FROM crew_moves WHERE from_stop_id = ? OR to_stop_id = ?').run(stopId, stopId)
   db.prepare('DELETE FROM crew WHERE stop_id = ?').run(stopId)
   db.prepare('DELETE FROM stops WHERE id = ?').run(stopId)
   retimeWorkflow(db, stop.day_id, stop.workflow)
-  applyTeamCrew(db, stop.day_id, stop.workflow)
   if (day?.id && !stopsFor(db, day.id, stop.workflow).length) {
     db.prepare('DELETE FROM plan_starts WHERE day_id = ? AND workflow = ?').run(day.id, stop.workflow)
   }
@@ -934,7 +1499,7 @@ export function setPlanStart(db, date, shift, workflowId, value) {
 export function clearAllPlans(db) {
   db.exec('BEGIN')
   try {
-    for (const table of ['meter_stints', 'tickets', 'messages', 'operator_shifts', 'crew', 'crew_switches', 'team_crew', 'stops', 'plan_teams', 'plan_starts', 'days']) {
+    for (const table of ['meter_stints', 'tickets', 'messages', 'operator_shifts', 'crew', 'crew_moves', 'crew_switches', 'team_crew', 'stops', 'plan_teams', 'plan_starts', 'days']) {
       db.prepare(`DELETE FROM ${table}`).run()
     }
     db.exec('COMMIT')
@@ -961,6 +1526,7 @@ export function clearWorkflow(db, date, shift, workflowId) {
     db.prepare('DELETE FROM plan_teams WHERE day_id = ? AND workflow = ?').run(day.id, workflow.id)
     db.prepare('DELETE FROM team_crew WHERE day_id = ? AND workflow = ?').run(day.id, workflow.id)
     db.prepare('DELETE FROM crew_switches WHERE day_id = ? AND workflow = ?').run(day.id, workflow.id)
+    db.prepare('DELETE FROM crew_moves WHERE day_id = ? AND workflow = ?').run(day.id, workflow.id)
     db.exec('COMMIT')
   } catch (error) {
     db.exec('ROLLBACK')
@@ -996,8 +1562,16 @@ export function moveToTeam(db, stopId, teamNo) {
     rememberTeamCrew(db, stop.day_id, stop.workflow)
     const sort = stopsOnTeam(db, stop.day_id, stop.workflow, team).reduce((max, item) => Math.max(max, item.sort_order), 0) + 1
     db.prepare('UPDATE stops SET team_no = ?, sort_order = ? WHERE id = ?').run(team, sort, stop.id)
+    const destinationCrew = teamCrewRows(db, stop.day_id, stop.workflow, team)
+    if (destinationCrew.length) {
+      writeStopCrew(db, stop.id, destinationCrew.map((seat) => ({
+        operatorId: seat.operator_id,
+        machineId: seat.machine_id,
+        joinAt: null,
+        releaseAt: null,
+      })))
+    }
     retimeWorkflow(db, stop.day_id, stop.workflow)
-    applyTeamCrew(db, stop.day_id, stop.workflow)
     const message = conflictMessage(db, stop.day_id, stop.workflow)
     if (message) throw new HttpError(400, message)
     db.exec('COMMIT')
@@ -1062,6 +1636,81 @@ export async function scheduleSwitch(db, stopId, input) {
   return getPlan(db, day.work_date, day.shift)
 }
 
+export async function scheduleMove(db, stopId, input) {
+  const stop = mustStop(db, stopId)
+  const day = db.prepare('SELECT * FROM days WHERE id = ?').get(stop.day_id)
+  if (workBegun(stop)) throw new HttpError(400, 'Work has already begun on that site.')
+  const seat = crewFor(db, stop.id).find((item) => item.operator_id === input.operatorId)
+  if (!seat) throw new HttpError(400, 'That operator is not on this stop.')
+  let notice = ''
+  const previousEnd = stop.window_end
+  const existingMove = db.prepare(
+    'SELECT * FROM crew_moves WHERE from_stop_id = ? AND operator_id = ?',
+  ).get(stop.id, seat.operator_id)
+  db.exec('BEGIN')
+  try {
+    let canceledToStopId = null
+    if (input.cancel) {
+      if (!existingMove) throw new HttpError(400, 'That move is not on this site.')
+      canceledToStopId = existingMove.to_stop_id
+      db.prepare('DELETE FROM crew_moves WHERE id = ?').run(existingMove.id)
+      // Join-at-dest-start becomes a starter seat; remove them from dest so cancel is not a conflict.
+      if (canceledToStopId) {
+        const destSeats = crewFor(db, canceledToStopId)
+          .filter((row) => row.operator_id !== seat.operator_id)
+          .map((row) => ({
+            operatorId: row.operator_id,
+            machineId: row.machine_id,
+            joinAt: row.join_at,
+            releaseAt: row.release_at,
+          }))
+        writeStopCrew(db, canceledToStopId, destSeats)
+      }
+      notice = 'The site move is canceled.'
+    } else {
+      const when = parseMoveTime(input.at)
+      const toStop = mustStop(db, input.toStopId)
+      if (toStop.day_id !== stop.day_id || toStop.workflow !== stop.workflow) {
+        throw new HttpError(400, 'Pick a site on this plan.')
+      }
+      if (toStop.id === stop.id) throw new HttpError(400, 'Pick a different site.')
+      if (workBegun(toStop)) throw new HttpError(400, 'Work has already begun on that site.')
+      // Allow retiming an existing leave at the current end even when wall end equals that leave.
+      const latest = Math.max(stop.window_end, existingMove?.at_minute ?? stop.window_end)
+      if (!(stop.window_start < when && when <= latest)) {
+        throw new HttpError(400, 'Pick a time during this site, or at its end.')
+      }
+      db.prepare('DELETE FROM crew_moves WHERE day_id = ? AND workflow = ? AND operator_id = ? AND from_stop_id = ?').run(
+        stop.day_id, stop.workflow, seat.operator_id, stop.id,
+      )
+      db.prepare(`INSERT INTO crew_moves (id, day_id, workflow, operator_id, from_stop_id, to_stop_id, at_minute, machine_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(
+        randomUUID(), stop.day_id, stop.workflow, seat.operator_id, stop.id, toStop.id, when, seat.machine_id,
+      )
+      notice = `Move to ${siteName(db, toStop.site_id)} at ${labelTime(when)}.`
+    }
+    applyTeamCrew(db, stop.day_id, stop.workflow)
+    if (!input.cancel) {
+      const when = parseMoveTime(input.at)
+      recalcStopAfterCrewChange(db, stop.id, when, { stepDuration })
+      if (input.toStopId) recalcStopAfterCrewChange(db, input.toStopId, when, { stepDuration })
+    }
+    retimeWorkflow(db, stop.day_id, stop.workflow)
+    if (!input.cancel) afterStopShortened(db, stop.day_id, stop.workflow, stop.id, previousEnd)
+    syncIncompleteStatus(db, stop.id)
+    if (!input.cancel && input.toStopId) syncIncompleteStatus(db, input.toStopId)
+    if (canceledToStopId) syncIncompleteStatus(db, canceledToStopId)
+    const message = conflictMessage(db, stop.day_id, stop.workflow)
+    if (message) throw new HttpError(400, message)
+    db.exec('COMMIT')
+  } catch (error) {
+    db.exec('ROLLBACK')
+    throw error
+  }
+  if (notice && day.trigger_result === 'go') await notifyOperator(db, day, seat.operator_id, 'switch', notice)
+  return getPlan(db, day.work_date, day.shift)
+}
+
 export function setTeamCrew(db, date, shift, workflowId, teamNo, input) {
   const workflow = workflowById(workflowId)
   if (!workflow) throw new HttpError(400, 'Unknown workflow.')
@@ -1083,7 +1732,17 @@ export function setTeamCrew(db, date, shift, workflowId, teamNo, input) {
     ensureTeam(db, day.id, workflow.id, team)
     assertStartingCrewFree(db, day.id, workflow.id, team, operatorIds)
     writeTeamCrew(db, day.id, workflow.id, team, operatorIds.map((operatorId) => ({ operatorId, machineId: machines[operatorId] || null })))
+    for (const stop of stopsOnTeam(db, day.id, workflow.id, team)) {
+      if (workBegun(stop)) continue
+      writeStopCrew(db, stop.id, operatorIds.map((operatorId) => ({
+        operatorId,
+        machineId: machines[operatorId] || null,
+        joinAt: null,
+        releaseAt: null,
+      })))
+    }
     applyTeamCrew(db, day.id, workflow.id)
+    retimeWorkflow(db, day.id, workflow.id)
     assertNotOnAnotherPlan(db, day.id, workflow.id, operatorIds)
     const message = conflictMessage(db, day.id, workflow.id)
     if (message) throw new HttpError(400, message)
@@ -1113,24 +1772,33 @@ export function copyWorkflowFromDate(db, date, shift, workflowId, fromDate) {
     db.prepare('DELETE FROM plan_teams WHERE day_id = ? AND workflow = ?').run(day.id, workflow.id)
     db.prepare('DELETE FROM team_crew WHERE day_id = ? AND workflow = ?').run(day.id, workflow.id)
     db.prepare('DELETE FROM crew_switches WHERE day_id = ? AND workflow = ?').run(day.id, workflow.id)
+    db.prepare('DELETE FROM crew_moves WHERE day_id = ? AND workflow = ?').run(day.id, workflow.id)
     const copiedIds = new Map()
     sourceStops.forEach((stop) => {
       const id = randomUUID()
       copiedIds.set(stop.id, id)
       const team = stop.team_no || 1
       ensureTeam(db, day.id, workflow.id, team)
+      const base = stop.base_minutes != null ? stop.base_minutes : Math.max(0, stop.window_end - stop.window_start)
       db.prepare(`INSERT INTO stops
-        (id, day_id, workflow, site_id, from_site_id, sort_order, team_no, window_start, window_end, release_at, status, travel_minutes, load_minutes, unload_minutes, driver_note, overrun_minutes)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'planned', ?, ?, ?, ?, 0)`).run(
-        id, day.id, stop.workflow, stop.site_id, stop.from_site_id, stop.sort_order, team, stop.window_start, stop.window_end, stop.release_at,
+        (id, day_id, workflow, site_id, from_site_id, sort_order, team_no, window_start, window_end, release_at, base_minutes, status, travel_minutes, load_minutes, unload_minutes, driver_note, overrun_minutes)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'planned', ?, ?, ?, ?, 0)`).run(
+        id, day.id, stop.workflow, stop.site_id, stop.from_site_id, stop.sort_order, team, stop.window_start, stop.window_end, stop.release_at, base,
         stop.travel_minutes, stop.load_minutes, stop.unload_minutes, stop.driver_note,
       )
       for (const seat of crewFor(db, stop.id)) {
-        db.prepare('INSERT INTO crew (id, stop_id, operator_id, machine_id, sort_order, release_at) VALUES (?, ?, ?, ?, ?, ?)').run(
-          randomUUID(), id, seat.operator_id, seat.machine_id, seat.sort_order, seat.release_at,
+        db.prepare('INSERT INTO crew (id, stop_id, operator_id, machine_id, sort_order, join_at, release_at) VALUES (?, ?, ?, ?, ?, ?, ?)').run(
+          randomUUID(), id, seat.operator_id, seat.machine_id, seat.sort_order, seat.join_at, seat.release_at,
         )
       }
     })
+    for (const move of movesFor(db, source.id, workflow.id)) {
+      if (!copiedIds.has(move.from_stop_id) || !copiedIds.has(move.to_stop_id)) continue
+      db.prepare(`INSERT INTO crew_moves (id, day_id, workflow, operator_id, from_stop_id, to_stop_id, at_minute, machine_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(
+        randomUUID(), day.id, workflow.id, move.operator_id, copiedIds.get(move.from_stop_id), copiedIds.get(move.to_stop_id), move.at_minute, move.machine_id,
+      )
+    }
     for (const stop of sourceStops) {
       if (stop.return_of && copiedIds.has(stop.return_of)) {
         db.prepare('UPDATE stops SET return_of = ? WHERE id = ?').run(copiedIds.get(stop.return_of), copiedIds.get(stop.id))
@@ -2525,6 +3193,123 @@ function linkedClientId(db, input, id) {
   return null
 }
 
+function refreshPlanStopsForSite(db, siteId) {
+  const site = db.prepare('SELECT * FROM sites WHERE id = ?').get(siteId)
+  if (!site) return
+  const stops = db.prepare(`SELECT stops.* FROM stops
+    WHERE stops.site_id = ? AND (stops.started_at IS NULL OR stops.started_at = '')`).all(siteId)
+  const previousEnds = new Map(stops.map((stop) => [stop.id, stop.window_end]))
+  const touched = new Map()
+  for (const stop of stops) {
+    if (stop.return_of) continue
+    const base = knownDuration(stop.workflow, site, {
+      load: stop.load_minutes,
+      travel: stop.travel_minutes,
+      unload: stop.unload_minutes,
+    })
+    if (!(base > 0)) continue
+    db.prepare('UPDATE stops SET base_minutes = ? WHERE id = ?').run(base, stop.id)
+    touched.set(`${stop.day_id}:${stop.workflow}`, { dayId: stop.day_id, workflow: stop.workflow })
+  }
+  for (const item of touched.values()) {
+    ensurePlanStart(db, item.dayId, item.workflow)
+    retimeWorkflow(db, item.dayId, item.workflow)
+    applyTeamCrew(db, item.dayId, item.workflow)
+    for (const stop of stopsFor(db, item.dayId, item.workflow)) {
+      if (!previousEnds.has(stop.id)) continue
+      afterStopShortened(db, item.dayId, item.workflow, stop.id, previousEnds.get(stop.id))
+    }
+  }
+}
+
+export function removeStopOperator(db, stopId, operatorId) {
+  const stop = mustStop(db, stopId)
+  const day = db.prepare('SELECT * FROM days WHERE id = ?').get(stop.day_id)
+  if (workBegun(stop)) throw new HttpError(400, 'Work has already begun on that site.')
+  const seats = crewFor(db, stop.id)
+  if (!seats.some((seat) => seat.operator_id === operatorId)) {
+    throw new HttpError(400, 'That operator is not on this site.')
+  }
+  const remaining = seats.filter((seat) => seat.operator_id !== operatorId)
+  if (!remaining.some((seat) => seat.join_at == null)) {
+    throw new HttpError(400, EMPTY_SITE_CREW)
+  }
+  db.exec('BEGIN')
+  try {
+    db.prepare('DELETE FROM crew_moves WHERE operator_id = ? AND (from_stop_id = ? OR to_stop_id = ?)').run(
+      operatorId, stop.id, stop.id,
+    )
+    writeStopCrew(db, stop.id, remaining.map((seat) => ({
+      operatorId: seat.operator_id,
+      machineId: seat.machine_id,
+      joinAt: seat.join_at,
+      releaseAt: seat.release_at,
+    })))
+    ensurePlanStart(db, day.id, stop.workflow)
+    applyTeamCrew(db, day.id, stop.workflow)
+    retimeWorkflow(db, day.id, stop.workflow)
+    syncIncompleteStatus(db, stop.id)
+    const message = conflictMessage(db, day.id, stop.workflow)
+    if (message) throw new HttpError(400, message)
+    db.exec('COMMIT')
+  } catch (error) {
+    db.exec('ROLLBACK')
+    throw error
+  }
+  return getPlan(db, day.work_date, day.shift)
+}
+
+export function addStopOperator(db, stopId, operatorId, machineId = null, resolutions = []) {
+  const stop = mustStop(db, stopId)
+  const day = db.prepare('SELECT * FROM days WHERE id = ?').get(stop.day_id)
+  if (workBegun(stop)) throw new HttpError(400, 'Work has already begun on that site.')
+  if (!operatorId) throw new HttpError(400, 'Choose an operator.')
+  const operator = db.prepare('SELECT * FROM operators WHERE id = ? AND active = 1').get(operatorId)
+  if (!operator) throw new HttpError(400, 'That operator is not on the crew list.')
+  const seats = crewFor(db, stop.id)
+  if (seats.some((seat) => seat.operator_id === operatorId)) {
+    throw new HttpError(400, 'That operator is already on this site.')
+  }
+  if (machineId) assertMachineFits(db, machineId, stop.workflow)
+  const previousEnd = stop.window_end
+  db.exec('BEGIN')
+  try {
+    writeStopCrew(db, stop.id, [
+      ...seats.map((seat) => ({
+        operatorId: seat.operator_id,
+        machineId: seat.machine_id,
+        joinAt: seat.join_at,
+        releaseAt: seat.release_at,
+      })),
+      { operatorId, machineId: machineId || null, joinAt: null, releaseAt: null },
+    ])
+    if (resolutions.length) {
+      const current = db.prepare('SELECT * FROM stops WHERE id = ?').get(stop.id)
+      applyOverlapResolutions(db, current, resolutions)
+    }
+    ensurePlanStart(db, day.id, stop.workflow)
+    applyTeamCrew(db, day.id, stop.workflow)
+    retimeWorkflow(db, day.id, stop.workflow)
+    applyTeamCrew(db, day.id, stop.workflow)
+    afterStopShortened(db, day.id, stop.workflow, stop.id, previousEnd)
+    for (const row of stopsFor(db, day.id, stop.workflow)) syncIncompleteStatus(db, row.id)
+    assertNotOnAnotherPlan(db, day.id, stop.workflow, [operatorId])
+    const machineMessage = machineConflictMessage(db, day.id)
+    if (machineMessage) throw new HttpError(400, machineMessage)
+    const conflicts = operatorConflictsForStop(db, stop.id)
+    if (conflicts.length) {
+      throw new HttpError(409, 'Some operators are busy in that window.', { conflicts })
+    }
+    const message = conflictMessage(db, day.id, stop.workflow)
+    if (message) throw new HttpError(400, message)
+    db.exec('COMMIT')
+  } catch (error) {
+    db.exec('ROLLBACK')
+    throw error
+  }
+  return getPlan(db, day.work_date, day.shift)
+}
+
 export function saveSite(db, input, id) {
   const settings = getSettings(db)
   if (!input.name?.trim()) throw new HttpError(400, 'Enter the site name.')
@@ -2535,9 +3320,15 @@ export function saveSite(db, input, id) {
   const area = input.area === '' || input.area == null ? null : fromDisplay('area', Number(input.area), settings.units)
   const sand = input.defaultSand === '' || input.defaultSand == null ? null : fromDisplay('sand', Number(input.defaultSand), settings.units)
   const existing = id ? db.prepare('SELECT * FROM sites WHERE id = ?').get(id) : null
+  const windowStart = Object.prototype.hasOwnProperty.call(input, 'windowStart')
+    ? parseTime(input.windowStart)
+    : (existing?.window_start ?? null)
+  const windowEnd = Object.prototype.hasOwnProperty.call(input, 'windowEnd')
+    ? parseTime(input.windowEnd)
+    : (existing?.window_end ?? null)
   const values = [
     clientId, input.name.trim(), input.address || '', input.phone || '', input.pushTag, input.sandTag, input.haulTag,
-    parseTime(input.windowStart), parseTime(input.windowEnd),
+    windowStart, windowEnd,
     durationField(input.pushMinutes, existing?.push_minutes),
     durationField(input.sandMinutes, existing?.sand_minutes),
     durationField(input.haulMinutes, existing?.haul_minutes),
@@ -2546,6 +3337,7 @@ export function saveSite(db, input, id) {
   ]
   if (id) {
     db.prepare(`UPDATE sites SET client_id = ?, name = ?, address = ?, phone = ?, push_tag = ?, sand_tag = ?, haul_tag = ?, window_start = ?, window_end = ?, push_minutes = ?, sand_minutes = ?, haul_minutes = ?, bylaw_earliest = ?, hazards = ?, area_sqft = ?, notes = ?, default_sand_yards = ? WHERE id = ?`).run(...values, id)
+    refreshPlanStopsForSite(db, id)
     return publicSite(db, db.prepare('SELECT * FROM sites WHERE id = ?').get(id))
   }
   const siteId = randomUUID()
