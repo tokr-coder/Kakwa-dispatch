@@ -714,8 +714,21 @@ textarea.log { white-space: pre-wrap; overflow-wrap: anywhere; font-weight: 400;
 .tl-chip-name { min-width: 0; }
 .tl-arrow {
   flex: 0 0 auto;
-  color: var(--move-color, var(--spruce));
-  font-weight: 700;
+  display: inline-block;
+  width: 0;
+  height: 0;
+  border-style: solid;
+  border-width: 5px 0 5px 8px;
+  border-color: transparent transparent transparent var(--move-color, var(--spruce));
+  vertical-align: middle;
+}
+.crew-chip-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.crew-chip-label .tl-arrow {
+  border-color: transparent transparent transparent currentColor;
 }
 button.tl-chip { cursor: pointer; }
 .tl-expand {

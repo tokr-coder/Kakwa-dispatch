@@ -723,6 +723,7 @@ export function createStop(db, input) {
   let start = readPlanStart(db, day.id, workflow.id)
   if (start == null) start = site.window_start != null ? site.window_start : submittedStart
   if (start == null) start = FALLBACK_START_MINUTE
+  const resolutions = Array.isArray(input.resolutions) ? input.resolutions : []
   db.exec('BEGIN')
   try {
     ensureTeam(db, day.id, workflow.id, team)
@@ -752,9 +753,23 @@ export function createStop(db, input) {
       releaseAt: null,
     })))
     retimeWorkflow(db, day.id, workflow.id)
+    if (resolutions.length) {
+      const current = db.prepare('SELECT * FROM stops WHERE id = ?').get(stopId)
+      applyOverlapResolutions(db, current, resolutions)
+      applyTeamCrew(db, day.id, workflow.id)
+      retimeWorkflow(db, day.id, workflow.id)
+      applyTeamCrew(db, day.id, workflow.id)
+      for (const stop of stopsFor(db, day.id, workflow.id)) syncIncompleteStatus(db, stop.id)
+    }
     if (day.trigger_result === 'go') {
       const placed = db.prepare('SELECT window_start FROM stops WHERE id = ?').get(stopId)
       db.prepare(`UPDATE stops SET status = 'go', released_start = ? WHERE id = ?`).run(placed.window_start, stopId)
+    }
+    const machineMessage = machineConflictMessage(db, day.id)
+    if (machineMessage) throw new HttpError(400, machineMessage)
+    const conflicts = operatorConflictsForStop(db, stopId)
+    if (conflicts.length) {
+      throw new HttpError(409, 'Some operators are busy in that window.', { conflicts })
     }
     assertNotOnAnotherPlan(db, day.id, workflow.id, crewFor(db, stopId).map((seat) => seat.operator_id))
     const message = conflictMessage(db, day.id, workflow.id)

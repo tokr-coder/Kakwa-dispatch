@@ -840,8 +840,8 @@ function timelineCrewChip(stop, seat, locked, colors = new Map()) {
   const joining = Boolean(seat.joining)
   const joinColor = colors.get(seat.joinMoveId) || ''
   const leaveColor = colors.get(seat.leaveMoveId || (leaving ? seat.moveId : '')) || ''
-  const joinArrow = joining ? `<span class="tl-arrow tl-arrow-in" style="${moveColorStyle(joinColor)}">→</span>` : ''
-  const leaveArrow = leaving ? `<span class="tl-arrow tl-arrow-out" style="${moveColorStyle(leaveColor)}">→</span>` : ''
+  const joinArrow = joining ? `<span class="tl-arrow tl-arrow-in" style="${moveColorStyle(joinColor)}" aria-hidden="true"></span>` : ''
+  const leaveArrow = leaving ? `<span class="tl-arrow tl-arrow-out" style="${moveColorStyle(leaveColor)}" aria-hidden="true"></span>` : ''
   const body = `${joinArrow}<span class="tl-chip-name">${esc(seat.operatorLabel)}</span>${leaveArrow}`
   const moveId = seat.leaveMoveId || seat.moveId || ''
   if (locked) return `<span class="tl-chip">${body}</span>`
@@ -969,10 +969,11 @@ function crewList(crew, assigning, stop, canSwitch) {
   return `<ul class="crew">${crew.map((seat) => {
     const leaving = Boolean(seat.leaving && seat.releaseAt)
     const joining = Boolean(seat.joining)
-    const chip = `${joining ? '→ ' : ''}${seat.operatorLabel}${leaving ? ' →' : ''}`
+    const joinMark = joining ? '<span class="tl-arrow tl-arrow-in" aria-hidden="true"></span> ' : ''
+    const leaveMark = leaving ? ' <span class="tl-arrow tl-arrow-out" aria-hidden="true"></span>' : ''
     const kind = leaving && joining ? 'is-leave is-join' : leaving ? 'is-leave' : joining ? 'is-join' : ''
     return `<li>
-    <div class="crew-line"><strong class="${kind}">${esc(chip)}</strong>${canSwitch && stop && !seat.hideSwitch ? `<button type="button" class="crew-switch" data-act="open-operator-move" data-stop="${esc(stop.id)}" data-operator="${esc(seat.operatorId)}" data-name="${esc(seat.operatorLabel)}" data-at="${esc(seat.releaseAt || stop.windowEnd || '')}" data-to="${esc(seat.moveToStopId || '')}" data-move="${esc(seat.leaveMoveId || seat.moveId || '')}">${seat.releaseLabel ? `Edit · ${esc(seat.releaseLabel)}` : 'Edit'}</button>` : ''}</div>
+    <div class="crew-line"><strong class="${kind} crew-chip-label">${joinMark}${esc(seat.operatorLabel)}${leaveMark}</strong>${canSwitch && stop && !seat.hideSwitch ? `<button type="button" class="crew-switch" data-act="open-operator-move" data-stop="${esc(stop.id)}" data-operator="${esc(seat.operatorId)}" data-name="${esc(seat.operatorLabel)}" data-at="${esc(seat.releaseAt || stop.windowEnd || '')}" data-to="${esc(seat.moveToStopId || '')}" data-move="${esc(seat.leaveMoveId || seat.moveId || '')}">${seat.releaseLabel ? `Edit · ${esc(seat.releaseLabel)}` : 'Edit'}</button>` : ''}</div>
     ${assigning ? `<span>${esc(seat.machineCode || 'No machine')}</span>` : ''}
   </li>`
   }).join('')}</ul>`
@@ -1205,6 +1206,7 @@ async function wizardView(workflow, step) {
   if (step === 'window') return windowStep()
   if (step === 'times') return haulTimes()
   if (step === 'operators') return operatorStep(workflow)
+  if (step === 'conflict') return draftConflictStep(workflow)
   return screen({ title: 'Plan', back: `#/plan/${workflow}`, body: '' })
 }
 
@@ -1317,28 +1319,66 @@ async function operatorStep(workflow) {
   }
   state.choices = result.payload
   state.error = ''
-  const taken = new Set(result.payload.operators.filter((person) => person.state === 'taken').map((person) => person.id))
-  state.draft.operatorIds = state.draft.operatorIds.filter((id) => !taken.has(id))
   return screen({
     kicker: 'Operators',
     title: 'Who works this site?',
-    lede: 'Defaults to the previous site’s operators. Timeline height scales with crew size.',
+    lede: 'Defaults to the previous site’s operators. Busy operators stay selectable — Add to Plan offers remove/move choices when needed.',
     back: `#/wizard/${workflow}/site`,
     body: `${pairingText(draft.operatorIds) ? `<p class="banner">${esc(pairingText(draft.operatorIds))}</p>` : ''}
       <p class="muted">${esc(site?.name || 'Site')} · about ${wall} min on the timeline with ${Math.max(1, draft.operatorIds.length || 1)} operator${(draft.operatorIds.length || 1) === 1 ? '' : 's'}.</p>
       <div class="stack">${result.payload.operators.map((person) => {
         const onPlan = person.onPlan
-        return `<button type="button" class="tap ${draft.operatorIds.includes(person.id) ? 'is-on' : ''}" data-act="toggle-operator" data-id="${person.id}" data-name="${esc(person.label)}" ${onPlan ? `data-taken="1" data-plan="${esc(person.where)}"` : ''} ${person.state === 'taken' ? 'disabled' : ''}>
+        const busy = person.state === 'taken'
+        return `<button type="button" class="tap ${draft.operatorIds.includes(person.id) ? 'is-on' : ''}" data-act="toggle-operator" data-id="${person.id}" data-name="${esc(person.label)}">
         <span class="tap-title">${esc(person.label)}</span>
         <span class="muted">${esc(person.experience)}</span>
         ${person.suggested ? '<span class="muted">Usual crew</span>' : ''}
         ${onPlan ? `<span class="muted">already on ${esc(person.where)}</span>` : ''}
-        ${person.state === 'taken' && !onPlan ? `<span class="muted">On ${esc(person.where)} in this window</span>` : ''}
+        ${busy && !onPlan ? `<span class="muted">On ${esc(person.where)} in this window</span>` : ''}
         ${person.state === 'coming' ? `<span class="muted">Coming from ${esc(person.where)}</span>` : ''}
         ${person.where && person.state === 'free' ? `<span class="muted">Also at ${esc(person.where)}</span>` : ''}
       </button>`
       }).join('')}</div>
       <button class="primary" type="button" data-act="save-stop" ${draft.operatorIds.length ? '' : 'disabled'}>Add to Plan</button>`,
+  })
+}
+
+function draftConflictStep(workflow) {
+  const conflict = state.draftConflict
+  if (!conflict || conflict.workflow !== workflow) {
+    go(`#/wizard/${workflow}/operators`)
+    return ''
+  }
+  const rows = conflict.conflicts || []
+  const choices = conflict.choices || {}
+  const body = rows.map((item) => {
+    const key = conflictKey(item)
+    const chosen = choices[key] || ''
+    const startLabel = item.sameWorkflow
+      ? `Move from ${item.otherSiteName} to this site when this site starts (${clockLabel(item.moveAt)})`
+      : `Move when this starts (same plan only)`
+    const endLabel = item.sameWorkflow
+      ? `Move from ${item.otherSiteName} to this site when ${item.otherSiteName} ends (${clockLabel(item.moveAtOtherEnd || item.otherWindowEnd)})`
+      : `Move when the other site ends (same plan only)`
+    return `<fieldset class="conflict-card">
+      <legend>${esc(item.operatorLabel)}</legend>
+      <p class="muted">Busy on ${esc(item.otherSiteName)} (${esc(clockLabel(item.otherWindowStart))}–${esc(clockLabel(item.otherWindowEnd))}) while this site is ${esc(clockLabel(item.currentWindowStart))}–${esc(clockLabel(item.currentWindowEnd))}.</p>
+      <label class="choice"><input type="radio" name="action:${esc(key)}" value="remove-current" ${chosen === 'remove-current' ? 'checked' : ''}> Remove from <strong>this</strong> site (${esc(item.currentSiteName)})</label>
+      <label class="choice"><input type="radio" name="action:${esc(key)}" value="remove-other" ${chosen === 'remove-other' ? 'checked' : ''}> Remove from <strong>${esc(item.otherSiteName)}</strong></label>
+      <label class="choice"><input type="radio" name="action:${esc(key)}" value="move" ${chosen === 'move' ? 'checked' : ''} ${item.sameWorkflow ? '' : 'disabled'}> ${esc(startLabel)}</label>
+      <label class="choice"><input type="radio" name="action:${esc(key)}" value="move-other-end" ${chosen === 'move-other-end' ? 'checked' : ''} ${item.sameWorkflow ? '' : 'disabled'}> ${esc(endLabel)}</label>
+    </fieldset>`
+  }).join('')
+  return screen({
+    kicker: 'Busy operators',
+    title: conflict.siteName || 'Add to Plan',
+    lede: 'Choose how to free each operator, then apply and add the site.',
+    back: `#/wizard/${workflow}/operators`,
+    body: `<form class="stack" data-form="resolve-draft-conflict">
+        <div class="stack">${body || '<p class="banner">No conflicts left.</p>'}</div>
+        <button class="back wide" type="button" data-act="cancel-draft-conflict">Back to operators</button>
+        <button class="primary" type="submit">Apply and add</button>
+      </form>`,
   })
 }
 
@@ -2621,7 +2661,6 @@ const actions = {
     go(`#/plan/${button.dataset.workflow}`, 'Copied that plan.')
   },
   'toggle-operator'(button) {
-    if (button.dataset.plan) return fail(`${button.dataset.name} is already on ${button.dataset.plan}.`)
     const id = button.dataset.id
     const list = state.draft.operatorIds || []
     state.draft.operatorIds = list.includes(id) ? list.filter((item) => item !== id) : [...list, id]
@@ -2641,11 +2680,78 @@ const actions = {
   },
   async 'save-stop'() {
     const draft = state.draft
-    const result = await api('/api/stops', { method: 'POST', body: { ...draft, date: state.date, shift: state.shift, team: 1 } })
+    const body = { ...draft, date: state.date, shift: state.shift, team: 1 }
+    const result = await api('/api/stops', { method: 'POST', body })
+    if (result.status === 409 && Array.isArray(result.payload.conflicts)) {
+      state.error = ''
+      state.draftConflict = {
+        workflow: draft.workflow,
+        siteName: siteById(draft.siteId)?.name || 'Site',
+        pending: body,
+        conflicts: result.payload.conflicts,
+        choices: {},
+      }
+      go(`#/wizard/${draft.workflow}/conflict`)
+      return
+    }
     if (result.status !== 200) return fail(result.payload.error)
+    state.draftConflict = null
     state.draft = { workflow: draft.workflow, operatorIds: [...draft.operatorIds], machines: {}, travelMinutes: draft.travelMinutes, loadMinutes: draft.loadMinutes, unloadMinutes: draft.unloadMinutes, releaseAt: '', machineCursor: 0 }
     state.plan = null
     go(`#/plan/${draft.workflow}`, result.payload.warning || 'Added to the plan.')
+  },
+  'cancel-draft-conflict'() {
+    state.draftConflict = null
+    state.error = ''
+    go(`#/wizard/${state.draft?.workflow || 'pushing'}/operators`)
+  },
+  async 'resolve-draft-conflict'(data) {
+    const conflict = state.draftConflict
+    if (!conflict?.pending) return fail('Nothing to resolve.')
+    const resolutions = []
+    for (const item of conflict.conflicts || []) {
+      const key = conflictKey(item)
+      const action = data[`action:${key}`]
+      if (!action) return fail(`Choose what to do with ${item.operatorLabel}.`)
+      if ((action === 'move' || action === 'move-other-end') && !item.sameWorkflow) {
+        return fail(`${item.operatorLabel}: move only works on the same plan. Remove them from one site instead.`)
+      }
+      resolutions.push({
+        operatorId: item.operatorId,
+        otherStopId: item.otherStopId,
+        action,
+        at: action === 'move-other-end' ? (item.moveAtOtherEnd || item.otherWindowEnd) : item.moveAt,
+      })
+    }
+    const result = await api('/api/stops', {
+      method: 'POST',
+      body: { ...conflict.pending, resolutions },
+    })
+    if (result.status === 409 && Array.isArray(result.payload.conflicts)) {
+      state.draftConflict = {
+        ...conflict,
+        conflicts: result.payload.conflicts,
+        choices: {},
+      }
+      state.error = ''
+      draw()
+      return
+    }
+    if (result.status !== 200) return fail(result.payload.error)
+    const draft = state.draft
+    state.draftConflict = null
+    state.draft = {
+      workflow: draft.workflow,
+      operatorIds: [...(draft.operatorIds || [])],
+      machines: {},
+      travelMinutes: draft.travelMinutes,
+      loadMinutes: draft.loadMinutes,
+      unloadMinutes: draft.unloadMinutes,
+      releaseAt: '',
+      machineCursor: 0,
+    }
+    state.plan = null
+    go(`#/plan/${conflict.workflow}`, result.payload.warning || 'Added to the plan.')
   },
   async 'decide-shift'(button) {
     const input = document.querySelector('form [name="snow"]')

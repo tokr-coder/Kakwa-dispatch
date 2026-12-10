@@ -102,8 +102,9 @@ test('a bylaw warning stays on the stop, and the next site keeps the team crew',
   const overlap = await api('/api/stops', { method: 'POST', body: {
     date, workflow: 'sanding', siteId: 'site-riverstone', windowStart: '05:15', windowEnd: '06:00', operatorIds: ['op-1'],
   } })
-  assert.equal(overlap.status, 400)
-  assert.match(overlap.payload.error, /Operator 1 is already on Pushing/)
+  assert.equal(overlap.status, 409)
+  assert.match(overlap.payload.error, /busy in that window/)
+  assert.equal(overlap.payload.conflicts?.[0]?.operatorId, 'op-1')
   const pair = await api('/api/stops', { method: 'POST', body: {
     date, workflow: 'pushing', siteId: 'site-horizon', windowStart: '09:00', windowEnd: '11:00', operatorIds: ['op-3', 'op-5'],
   } })
@@ -866,8 +867,9 @@ test('choosing crew refuses an operator already on another plan at the same time
   const blocked = await api('/api/stops', { method: 'POST', body: {
     date: dated, workflow: 'hauling', siteId: 'site-northgate', operatorIds: ['op-2'], travelMinutes: 20, loadMinutes: 20, unloadMinutes: 20,
   } })
-  assert.equal(blocked.status, 400)
-  assert.match(blocked.payload.error, /Operator 2 is already on Pushing/)
+  assert.equal(blocked.status, 409)
+  assert.match(blocked.payload.error, /busy in that window/)
+  assert.equal(blocked.payload.conflicts?.[0]?.operatorId, 'op-2')
   const choices = await api(`/api/choices?date=${dated}&workflow=sanding&start=05:00&end=07:00`)
   const person = choices.payload.operators.find((item) => item.id === 'op-2')
   assert.equal(person.state, 'taken')
@@ -875,6 +877,48 @@ test('choosing crew refuses an operator already on another plan at the same time
   assert.equal(person.where, 'Pushing')
   const night = await api('/api/stops', { method: 'POST', body: { date: dated, shift: 'night', workflow: 'sanding', siteId: 'site-cedar', operatorIds: ['op-2'] } })
   assert.equal(night.status, 200, night.payload.error)
+})
+
+test('adding a site with a busy operator offers conflict resolutions', async () => {
+  const api = client()
+  await api('/api/auth/login', { method: 'POST', body: { email: 'dispatcher@kakwa.example', password: 'spruce-day-shift' } })
+  const date = addDays(today, 73)
+  assert.equal((await api('/api/plan/start', { method: 'POST', body: { date, workflow: 'pushing', start: '05:00' } })).status, 200)
+  assert.equal((await api('/api/plan/start', { method: 'POST', body: { date, workflow: 'sanding', start: '05:00' } })).status, 200)
+  const push = await api('/api/stops', {
+    method: 'POST',
+    body: { date, workflow: 'pushing', siteId: 'site-horizon', operatorIds: ['op-3', 'op-4'] },
+  })
+  assert.equal(push.status, 200, push.payload.error)
+  const blocked = await api('/api/stops', {
+    method: 'POST',
+    body: { date, workflow: 'sanding', siteId: 'site-northgate', operatorIds: ['op-4', 'op-2'] },
+  })
+  assert.equal(blocked.status, 409, blocked.payload.error)
+  assert.ok(Array.isArray(blocked.payload.conflicts))
+  const hit = blocked.payload.conflicts.find((row) => row.operatorId === 'op-4')
+  assert.ok(hit)
+  assert.equal(hit.otherStopId, push.payload.stop.id)
+  assert.equal(hit.sameWorkflow, false)
+  const added = await api('/api/stops', {
+    method: 'POST',
+    body: {
+      date, workflow: 'sanding', siteId: 'site-northgate', operatorIds: ['op-4', 'op-2'],
+      resolutions: [{
+        operatorId: 'op-4',
+        otherStopId: push.payload.stop.id,
+        action: 'remove-other',
+      }],
+    },
+  })
+  assert.equal(added.status, 200, added.payload.error)
+  const plan = await api(`/api/plan?date=${date}`)
+  const horizon = plan.payload.stops.find((stop) => stop.id === push.payload.stop.id)
+  const north = plan.payload.stops.find((stop) => stop.id === added.payload.stop.id)
+  assert.ok(!horizon.crew.some((seat) => seat.operatorId === 'op-4'))
+  assert.ok(horizon.crew.some((seat) => seat.operatorId === 'op-3'))
+  assert.ok(north.crew.some((seat) => seat.operatorId === 'op-4'))
+  assert.ok(north.crew.some((seat) => seat.operatorId === 'op-2'))
 })
 
 test('choices keeps operator picking usable across overnight and equal windows', async () => {
