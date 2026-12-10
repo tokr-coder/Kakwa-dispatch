@@ -196,10 +196,13 @@ export function recalcStopAfterCrewChange(db, stopId, changeAt, {
     return (joined || joinsNow) && !left
   }).length
   const end = changeAt > start
-    ? endAfterCrewChange(base, start, changeAt, Math.max(1, before), Math.max(1, after || 1))
-    : start + scaledWallMinutes(base, Math.max(1, after || before || 1))
+    ? endAfterCrewChange(base, start, changeAt, Math.max(1, before), after)
+    : after <= 0
+      ? start
+      : start + scaledWallMinutes(base, Math.max(1, after || before || 1))
   const finalEnd = wallEndFromEvents(base, start, Math.max(1, starterSeats(seats).length || 1), crewEvents(seats, start))
-  db.prepare('UPDATE stops SET window_end = ?, base_minutes = ? WHERE id = ?').run(Math.max(end, finalEnd), base, stop.id)
+  const chosen = after <= 0 ? Math.min(end, finalEnd) : Math.max(end, finalEnd)
+  db.prepare('UPDATE stops SET window_end = ?, base_minutes = ? WHERE id = ?').run(chosen, base, stop.id)
   return db.prepare('SELECT * FROM stops WHERE id = ?').get(stop.id)
 }
 

@@ -586,19 +586,24 @@ async function home() {
   })
 }
 
-function planTools(workflow, plan) {
+function planCopyTool(workflow, plan) {
   const empty = !plan.stops.some((stop) => stop.workflow === workflow)
   const dates = empty ? (plan.copyDates?.[workflow] || []) : []
-  const copy = dates.length ? `<button class="tap" type="button" data-act="open-copy"><span class="tap-title">Copy From</span></button>
+  if (!dates.length) return ''
+  return `<button class="tap" type="button" data-act="open-copy"><span class="tap-title">Copy From</span></button>
     <dialog class="copy-dialog">
       <div class="stack">
         <p class="kicker">Copy from date</p>
         ${dates.map((date) => `<button type="button" class="tap" data-act="copy-plan-date" data-workflow="${esc(workflow)}" data-date="${esc(date)}"><span class="tap-title">${esc(namedDate(date))}</span></button>`).join('')}
         <button class="back" type="button" data-act="close-copy">Cancel</button>
       </div>
-    </dialog>` : ''
-  const clear = empty ? '' : `<button class="tap" type="button" data-act="clear-plan" data-workflow="${esc(workflow)}"><span class="tap-title">Clear Plan</span><span class="muted">Clears this plan only.</span></button>`
-  return `${copy}${clear}`
+    </dialog>`
+}
+
+function planClearTool(workflow, plan) {
+  const empty = !plan.stops.some((stop) => stop.workflow === workflow)
+  if (empty) return ''
+  return `<button class="tap" type="button" data-act="clear-plan" data-workflow="${esc(workflow)}"><span class="tap-title">Clear Plan</span><span class="muted">Clears this plan only.</span></button>`
 }
 
 function currentTeam(workflow) {
@@ -765,8 +770,8 @@ function timelineCard(stop, rangeStart, assigning, highlight) {
   const height = Math.max(56, (end - start) * TIMELINE_PX_PER_MIN)
   const locked = Boolean(stop.startedAt)
   const focus = highlight && (highlight.from === stop.id || highlight.to === stop.id)
-  const kicker = stop.isReturn ? 'Return' : stop.status === 'partial' ? 'Partly done' : stop.status
-  return `<article class="tl-card ${focus ? 'is-focus' : ''}" style="top:${top}px;height:${height}px" data-stop="${esc(stop.id)}">
+  const kicker = stop.isReturn ? 'Return' : stop.status === 'incomplete' ? 'Incomplete' : stop.status === 'partial' ? 'Partly done' : stop.status
+  return `<article class="tl-card ${focus ? 'is-focus' : ''}${stop.status === 'incomplete' ? ' is-incomplete' : ''}" style="top:${top}px;height:${height}px" data-stop="${esc(stop.id)}">
       <div class="tl-card-body">
         <p class="kicker">${esc(kicker)}</p>
         <h2><a href="#/stop/${stop.id}">${esc(stop.siteName)}</a></h2>
@@ -809,14 +814,15 @@ async function planView(workflow) {
         : 'One timeline for the plan. Overlapping sites open columns beside the hour spine.',
     back: '#/home',
     body: `${whenControl()}
-      ${planTools(workflow, plan)}
+      ${planCopyTool(workflow, plan)}
       <div class="plan-board">
         <label class="field"><span>Starts at</span><input type="time" data-act="plan-start" data-workflow="${esc(workflow)}" value="${esc(plan.starts?.[workflow] || '')}" ${begun ? 'disabled' : ''}></label>
         ${planTimelineBoard(workflow, plan)}
         <a class="primary" href="#/wizard/${workflow}/site">Add</a>
         <button type="button" class="back wide" data-go="#/home">Done</button>
       </div>
-      ${moveDialog(plan, workflow)}`,
+      ${moveDialog(plan, workflow)}
+      ${planClearTool(workflow, plan)}`,
   })
 }
 
@@ -876,6 +882,22 @@ function moveDialog(plan, workflow) {
     </dialog>`
 }
 
+function addOperatorDialog(stop, catalog) {
+  const onStop = new Set((stop.crew || []).map((seat) => seat.operatorId))
+  const people = (catalog.operators || []).filter((person) => !onStop.has(person.id))
+  return `<dialog class="copy-dialog add-operator-dialog">
+      <div class="stack">
+        <p class="kicker">Add operator</p>
+        <p class="muted">Adds them for the whole site. Timeline duration scales with crew size.</p>
+        ${people.length ? people.map((person) => `<button type="button" class="tap" data-act="add-operator" data-stop="${esc(stop.id)}" data-id="${esc(person.id)}">
+          <span class="tap-title">${esc(person.label)}</span>
+          <span class="muted">${esc(person.experience || '')}</span>
+        </button>`).join('') : '<p class="banner">Everyone is already on this site.</p>'}
+        <button class="back" type="button" data-act="close-add-operator">Cancel</button>
+      </div>
+    </dialog>`
+}
+
 function teamDialog(teams) {
   return `<dialog class="copy-dialog team-dialog">
       <div class="stack">
@@ -918,8 +940,8 @@ function card(stop, index, stops, assigning) {
   const locked = Boolean(stop.startedAt)
   const prevLocked = index > 0 && Boolean(stops[index - 1].startedAt)
   const nextLocked = index < stops.length - 1 && Boolean(stops[index + 1].startedAt)
-  const kicker = stop.isReturn ? 'Return' : stop.status === 'partial' ? 'Partly done' : stop.status
-  return `<li class="card">
+  const kicker = stop.isReturn ? 'Return' : stop.status === 'incomplete' ? 'Incomplete' : stop.status === 'partial' ? 'Partly done' : stop.status
+  return `<li class="card${stop.status === 'incomplete' ? ' is-incomplete' : ''}">
     <p class="kicker">${esc(kicker)}</p>
     <h2><a href="#/stop/${stop.id}">${esc(title)}</a></h2>
     <p class="muted">${stop.isReturn ? 'Same site, coming back. ' : ''}Start ${esc(clockLabel(stop.windowStart))} · End ${esc(clockLabel(stop.windowEnd))}${stop.releaseAt ? ` · leave ${esc(clockLabel(stop.releaseAt))}` : ''}</p>
@@ -1055,6 +1077,7 @@ async function planningStop(stop, plan) {
             <button type="button" aria-label="Move down" data-act="move-stop" data-id="${stop.id}" data-direction="1" ${index === siblings.length - 1 || nextLocked ? 'disabled' : ''}>↓</button>
           </div></div>
           ${crewList(stop.crew, plan.settings.machineAssignment, stop, !stop.startedAt)}
+          <button class="back wide" type="button" data-act="open-add-operator">Add operator</button>
           <label class="field"><span>Crew note</span><textarea name="note">${esc(form.note)}</textarea></label>
           ${siteDetailFields(form, catalog.settings.units, { end: 'usualEnd' })}
           <button class="back wide" type="button" data-act="remove-stop" data-id="${stop.id}" data-workflow="${stop.workflow}">Remove from the plan</button>
@@ -1063,7 +1086,8 @@ async function planningStop(stop, plan) {
           <button class="primary" type="submit">Save plan stop</button>
         </div>
       </form>
-      ${moveDialog(plan, stop.workflow)}`,
+      ${moveDialog(plan, stop.workflow)}
+      ${addOperatorDialog(stop, catalog)}`,
   })
 }
 
@@ -2308,6 +2332,24 @@ const actions = {
     document.querySelector('.move-dialog')?.close()
     state.plan = result.payload
     state.switchSeat = null
+    state.editorKey = ''
+    draw()
+  },
+  'open-add-operator'() {
+    document.querySelector('.add-operator-dialog')?.showModal()
+  },
+  'close-add-operator'() {
+    document.querySelector('.add-operator-dialog')?.close()
+  },
+  async 'add-operator'(button) {
+    const result = await api(`/api/stops/${button.dataset.stop}/add-crew`, {
+      method: 'POST',
+      body: { operatorId: button.dataset.id },
+    })
+    if (result.status !== 200) return fail(result.payload.error)
+    document.querySelector('.add-operator-dialog')?.close()
+    state.plan = result.payload
+    state.catalog = null
     state.editorKey = ''
     draw()
   },

@@ -1885,8 +1885,54 @@ test('removing an operator from a stop retimes the wall clock', async () => {
     assert.equal(stop.crew[0].operatorId, 'op-1')
     assert.equal(stop.baseMinutes, 120)
     assert.equal(stop.windowEnd, '07:00')
+    const blocked = await api(`/api/stops/${first.payload.stop.id}/remove-crew`, {
+      method: 'POST', body: { operatorId: 'op-1' },
+    })
+    assert.equal(blocked.status, 400)
+    assert.match(blocked.payload.error, /at least one operator/i)
+    const added = await api(`/api/stops/${first.payload.stop.id}/add-crew`, {
+      method: 'POST', body: { operatorId: 'op-2' },
+    })
+    assert.equal(added.status, 200, added.payload.error)
+    const withTwo = added.payload.stops.find((item) => item.id === first.payload.stop.id)
+    assert.equal(withTwo.crew.length, 2)
+    assert.equal(withTwo.windowEnd, '06:00')
   } finally {
     await api('/api/sites/site-northgate', { method: 'PATCH', body: north })
+  }
+})
+
+test('moving the last operator ends the stop early and marks it incomplete', async () => {
+  const api = client()
+  await api('/api/auth/login', { method: 'POST', body: { email: 'dispatcher@kakwa.example', password: 'spruce-day-shift' } })
+  const catalog = await api('/api/catalog')
+  const north = catalog.payload.sites.find((site) => site.id === 'site-northgate')
+  const cedar = catalog.payload.sites.find((site) => site.id === 'site-cedar')
+  try {
+    assert.equal((await api('/api/sites/site-northgate', { method: 'PATCH', body: { ...north, pushMinutes: 120 } })).status, 200)
+    assert.equal((await api('/api/sites/site-cedar', { method: 'PATCH', body: { ...cedar, pushMinutes: 60 } })).status, 200)
+    const date = addDays(today, 51)
+    assert.equal((await api('/api/plan/start', { method: 'POST', body: { date, workflow: 'pushing', start: '05:00' } })).status, 200)
+    const head = await api('/api/stops', { method: 'POST', body: {
+      date, workflow: 'pushing', siteId: 'site-northgate', operatorIds: ['op-1'],
+    } })
+    assert.equal(head.status, 200, head.payload.error)
+    assert.equal(head.payload.stop.windowEnd, '07:00')
+    const tail = await api('/api/stops', { method: 'POST', body: {
+      date, workflow: 'pushing', siteId: 'site-cedar', operatorIds: ['op-2'],
+    } })
+    assert.equal(tail.status, 200, tail.payload.error)
+    const moved = await api(`/api/stops/${head.payload.stop.id}/move-crew`, { method: 'POST', body: {
+      operatorId: 'op-1', at: '05:45', toStopId: tail.payload.stop.id,
+    } })
+    assert.equal(moved.status, 200, moved.payload.error)
+    const left = moved.payload.stops.find((stop) => stop.id === head.payload.stop.id)
+    assert.equal(left.windowEnd, '05:45')
+    assert.equal(left.status, 'incomplete')
+    assert.equal(left.baseMinutes, 120)
+  } finally {
+    await api('/api/sites/site-northgate', { method: 'PATCH', body: north })
+    await api('/api/sites/site-cedar', { method: 'PATCH', body: cedar })
   }
 })
 

@@ -659,6 +659,11 @@ textarea.log { white-space: pre-wrap; overflow-wrap: anywhere; font-weight: 400;
   box-shadow: var(--shadow);
   overflow: hidden;
 }
+.tl-card.is-incomplete,
+.card.is-incomplete {
+  border-color: var(--brass);
+  background: var(--brass-soft);
+}
 .tl-card.is-focus {
   border-color: var(--spruce);
   box-shadow: 0 0 0 2px var(--spruce-soft), var(--shadow);

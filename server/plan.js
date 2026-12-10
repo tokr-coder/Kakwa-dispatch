@@ -815,6 +815,7 @@ export function updateStop(db, id, input) {
     applyTeamCrew(db, day.id, existing.workflow)
     retimeWorkflow(db, day.id, existing.workflow)
     applyTeamCrew(db, day.id, existing.workflow)
+    for (const stop of stopsFor(db, day.id, existing.workflow)) syncIncompleteStatus(db, stop.id)
     const machineMessage = machineConflictMessage(db, day.id)
     if (machineMessage) throw new HttpError(400, machineMessage)
     const conflicts = operatorConflictsForStop(db, existing.id)
@@ -1015,6 +1016,36 @@ export function operatorConflictsForStop(db, stopId) {
   return conflicts
 }
 
+const EMPTY_SITE_CREW = 'Keep at least one operator on the site. Finish or remove the site instead of leaving it empty.'
+
+function operatorMinutesDelivered(stop, seats) {
+  let total = 0
+  for (const seat of seats || []) {
+    const join = seat.join_at == null ? stop.window_start : seat.join_at
+    const leave = seat.release_at == null ? stop.window_end : seat.release_at
+    total += Math.max(0, Math.min(leave, stop.window_end) - Math.max(join, stop.window_start))
+  }
+  return total
+}
+
+function syncIncompleteStatus(db, stopId) {
+  const stop = mustStop(db, stopId)
+  if (workBegun(stop)) return
+  if (stop.status === 'hold' || stop.status === 'done') return
+  const seats = crewFor(db, stopId)
+  const base = stop.base_minutes != null && stop.base_minutes > 0
+    ? stop.base_minutes
+    : Math.max(0, stop.window_end - stop.window_start)
+  const incomplete = base > 0 && operatorMinutesDelivered(stop, seats) + 0.5 < base
+  const day = db.prepare('SELECT * FROM days WHERE id = ?').get(stop.day_id)
+  const ready = day?.trigger_result === 'go' ? 'go' : 'planned'
+  if (incomplete && stop.status !== 'incomplete') {
+    db.prepare(`UPDATE stops SET status = 'incomplete' WHERE id = ?`).run(stopId)
+  } else if (!incomplete && stop.status === 'incomplete') {
+    db.prepare(`UPDATE stops SET status = ? WHERE id = ?`).run(ready, stopId)
+  }
+}
+
 function writeCrewWithoutOperator(db, stopId, operatorId) {
   const seats = crewFor(db, stopId)
   if (!seats.some((seat) => seat.operator_id === operatorId)) {
@@ -1022,7 +1053,7 @@ function writeCrewWithoutOperator(db, stopId, operatorId) {
   }
   const remaining = seats.filter((seat) => seat.operator_id !== operatorId)
   if (!remaining.some((seat) => seat.join_at == null)) {
-    throw new HttpError(400, 'Keep at least one operator on the site.')
+    throw new HttpError(400, EMPTY_SITE_CREW)
   }
   db.prepare('DELETE FROM crew_moves WHERE operator_id = ? AND (from_stop_id = ? OR to_stop_id = ?)').run(
     operatorId, stopId, stopId,
@@ -1346,6 +1377,8 @@ export async function scheduleMove(db, stopId, input) {
       if (input.toStopId) recalcStopAfterCrewChange(db, input.toStopId, when, { stepDuration })
     }
     retimeWorkflow(db, stop.day_id, stop.workflow)
+    syncIncompleteStatus(db, stop.id)
+    if (!input.cancel && input.toStopId) syncIncompleteStatus(db, input.toStopId)
     const message = conflictMessage(db, stop.day_id, stop.workflow)
     if (message) throw new HttpError(400, message)
     db.exec('COMMIT')
@@ -2873,7 +2906,7 @@ export function removeStopOperator(db, stopId, operatorId) {
   }
   const remaining = seats.filter((seat) => seat.operator_id !== operatorId)
   if (!remaining.some((seat) => seat.join_at == null)) {
-    throw new HttpError(400, 'Keep at least one operator on the site.')
+    throw new HttpError(400, EMPTY_SITE_CREW)
   }
   db.exec('BEGIN')
   try {
@@ -2889,6 +2922,46 @@ export function removeStopOperator(db, stopId, operatorId) {
     ensurePlanStart(db, day.id, stop.workflow)
     applyTeamCrew(db, day.id, stop.workflow)
     retimeWorkflow(db, day.id, stop.workflow)
+    syncIncompleteStatus(db, stop.id)
+    const message = conflictMessage(db, day.id, stop.workflow)
+    if (message) throw new HttpError(400, message)
+    db.exec('COMMIT')
+  } catch (error) {
+    db.exec('ROLLBACK')
+    throw error
+  }
+  return getPlan(db, day.work_date, day.shift)
+}
+
+export function addStopOperator(db, stopId, operatorId, machineId = null) {
+  const stop = mustStop(db, stopId)
+  const day = db.prepare('SELECT * FROM days WHERE id = ?').get(stop.day_id)
+  if (workBegun(stop)) throw new HttpError(400, 'Work has already begun on that site.')
+  if (!operatorId) throw new HttpError(400, 'Choose an operator.')
+  const operator = db.prepare('SELECT * FROM operators WHERE id = ? AND active = 1').get(operatorId)
+  if (!operator) throw new HttpError(400, 'That operator is not on the crew list.')
+  const seats = crewFor(db, stop.id)
+  if (seats.some((seat) => seat.operator_id === operatorId)) {
+    throw new HttpError(400, 'That operator is already on this site.')
+  }
+  if (machineId) assertMachineFits(db, machineId, stop.workflow)
+  db.exec('BEGIN')
+  try {
+    writeStopCrew(db, stop.id, [
+      ...seats.map((seat) => ({
+        operatorId: seat.operator_id,
+        machineId: seat.machine_id,
+        joinAt: seat.join_at,
+        releaseAt: seat.release_at,
+      })),
+      { operatorId, machineId: machineId || null, joinAt: null, releaseAt: null },
+    ])
+    ensurePlanStart(db, day.id, stop.workflow)
+    applyTeamCrew(db, day.id, stop.workflow)
+    retimeWorkflow(db, day.id, stop.workflow)
+    assertNotOnAnotherPlan(db, day.id, stop.workflow, [operatorId])
+    const machineMessage = machineConflictMessage(db, day.id)
+    if (machineMessage) throw new HttpError(400, machineMessage)
     const message = conflictMessage(db, day.id, stop.workflow)
     if (message) throw new HttpError(400, message)
     db.exec('COMMIT')
