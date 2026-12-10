@@ -1208,6 +1208,21 @@ function machineConflictMessage(db, dayId) {
   return ''
 }
 
+function freePortionsInWindow(targetPresence, otherPresence) {
+  const freeBefore = otherPresence.start > targetPresence.start
+    ? Math.min(otherPresence.start, targetPresence.end) - targetPresence.start
+    : 0
+  const freeAfter = otherPresence.end < targetPresence.end
+    ? targetPresence.end - Math.max(otherPresence.end, targetPresence.start)
+    : 0
+  return {
+    freeBeforeMinutes: Math.max(0, freeBefore),
+    freeAfterMinutes: Math.max(0, freeAfter),
+    leaveForOtherAt: otherPresence.start,
+    returnAt: otherPresence.end,
+  }
+}
+
 export function operatorConflictsForStop(db, stopId) {
   const current = mustStop(db, stopId)
   const conflicts = []
@@ -1226,6 +1241,9 @@ export function operatorConflictsForStop(db, stopId) {
       const key = `${seat.operator_id}:${other.id}`
       if (seen.has(key)) continue
       seen.add(key)
+      const portions = freePortionsInWindow(left, right)
+      const fullyBusy = portions.freeBeforeMinutes <= 0 && portions.freeAfterMinutes <= 0
+      const sameWorkflow = other.workflow === current.workflow
       const moveAt = Math.max(left.start, right.start)
       conflicts.push({
         operatorId: seat.operator_id,
@@ -1240,8 +1258,15 @@ export function operatorConflictsForStop(db, stopId) {
         otherWindowStart: formatTime(other.window_start),
         otherWindowEnd: formatTime(other.window_end),
         moveAt: formatTime(moveAt),
-        moveAtOtherEnd: formatTime(other.window_end),
-        sameWorkflow: other.workflow === current.workflow,
+        moveAtOtherEnd: formatTime(right.end),
+        leaveForOtherAt: formatTime(portions.leaveForOtherAt),
+        returnAt: formatTime(portions.returnAt),
+        freeBeforeMinutes: portions.freeBeforeMinutes,
+        freeAfterMinutes: portions.freeAfterMinutes,
+        fullyBusy,
+        canServeBefore: sameWorkflow && !fullyBusy && portions.freeBeforeMinutes > 0,
+        canServeAfter: sameWorkflow && !fullyBusy && portions.freeAfterMinutes > 0,
+        sameWorkflow,
       })
     }
   }
@@ -1298,6 +1323,16 @@ function writeCrewWithoutOperator(db, stopId, operatorId) {
   })))
 }
 
+function writeCrewMove(db, fromStop, toStopId, operatorId, machineId, when) {
+  db.prepare('DELETE FROM crew_moves WHERE day_id = ? AND workflow = ? AND operator_id = ? AND from_stop_id = ?').run(
+    fromStop.day_id, fromStop.workflow, operatorId, fromStop.id,
+  )
+  db.prepare(`INSERT INTO crew_moves (id, day_id, workflow, operator_id, from_stop_id, to_stop_id, at_minute, machine_id)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(
+    randomUUID(), fromStop.day_id, fromStop.workflow, operatorId, fromStop.id, toStopId, when, machineId,
+  )
+}
+
 function applyOverlapResolutions(db, current, resolutions = []) {
   for (const item of resolutions) {
     const operatorId = item.operatorId
@@ -1315,26 +1350,59 @@ function applyOverlapResolutions(db, current, resolutions = []) {
       writeCrewWithoutOperator(db, other.id, operatorId)
       continue
     }
-    if (action === 'move' || action === 'move-other-end') {
+    if (action === 'move' || action === 'move-other-end' || action === 'serve-after') {
       if (other.workflow !== current.workflow) {
         throw new HttpError(400, 'Moves only work between sites on the same plan.')
       }
       if (workBegun(other)) throw new HttpError(400, 'Work has already begun on that site.')
       const seat = crewFor(db, other.id).find((row) => row.operator_id === operatorId)
       if (!seat) throw new HttpError(400, 'That operator is not on the other site.')
-      const when = action === 'move-other-end'
-        ? (parseTime(item.at) ?? other.window_end)
+      const currentPresence = presence(db, current, operatorId)
+      const otherPresence = presence(db, other, operatorId)
+      if (currentPresence && otherPresence) {
+        const portions = freePortionsInWindow(currentPresence, otherPresence)
+        if (portions.freeBeforeMinutes <= 0 && portions.freeAfterMinutes <= 0) {
+          throw new HttpError(400, 'No free time in this window to schedule a move.')
+        }
+        if ((action === 'serve-after' || action === 'move-other-end') && portions.freeAfterMinutes <= 0) {
+          throw new HttpError(400, 'No free time after the other site in this window.')
+        }
+      }
+      const when = action === 'move-other-end' || action === 'serve-after'
+        ? (parseTime(item.at) ?? otherPresence?.end ?? other.window_end)
         : (parseTime(item.at) ?? current.window_start)
       if (!(other.window_start < when && when <= other.window_end)) {
         throw new HttpError(400, 'Pick a leave time during the other site.')
       }
-      db.prepare('DELETE FROM crew_moves WHERE day_id = ? AND workflow = ? AND operator_id = ? AND from_stop_id = ?').run(
-        other.day_id, other.workflow, operatorId, other.id,
-      )
-      db.prepare(`INSERT INTO crew_moves (id, day_id, workflow, operator_id, from_stop_id, to_stop_id, at_minute, machine_id)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(
-        randomUUID(), other.day_id, other.workflow, operatorId, other.id, current.id, when, seat.machine_id,
-      )
+      writeCrewMove(db, other, current.id, operatorId, seat.machine_id, when)
+      continue
+    }
+    if (action === 'serve-before') {
+      if (other.workflow !== current.workflow) {
+        throw new HttpError(400, 'Moves only work between sites on the same plan.')
+      }
+      if (workBegun(other) || workBegun(current)) {
+        throw new HttpError(400, 'Work has already begun on that site.')
+      }
+      const currentSeat = crewFor(db, current.id).find((row) => row.operator_id === operatorId)
+      if (!currentSeat) throw new HttpError(400, 'That operator is not on this site.')
+      if (!crewFor(db, other.id).some((row) => row.operator_id === operatorId)) {
+        throw new HttpError(400, 'That operator is not on the other site.')
+      }
+      const currentPresence = presence(db, current, operatorId)
+      const otherPresence = presence(db, other, operatorId)
+      if (currentPresence && otherPresence) {
+        const portions = freePortionsInWindow(currentPresence, otherPresence)
+        if (portions.freeBeforeMinutes <= 0) {
+          throw new HttpError(400, 'No free time before the other site in this window.')
+        }
+      }
+      const leaveAt = parseTime(item.at) ?? otherPresence?.start ?? other.window_start
+      if (!(current.window_start < leaveAt && leaveAt <= current.window_end)) {
+        throw new HttpError(400, 'Pick a leave time during this site.')
+      }
+      // Work this site for the free start, then continue the original assignment.
+      writeCrewMove(db, current, other.id, operatorId, currentSeat.machine_id, leaveAt)
       continue
     }
     throw new HttpError(400, 'Choose remove or move for each busy operator.')
@@ -3191,7 +3259,7 @@ export function removeStopOperator(db, stopId, operatorId) {
   return getPlan(db, day.work_date, day.shift)
 }
 
-export function addStopOperator(db, stopId, operatorId, machineId = null) {
+export function addStopOperator(db, stopId, operatorId, machineId = null, resolutions = []) {
   const stop = mustStop(db, stopId)
   const day = db.prepare('SELECT * FROM days WHERE id = ?').get(stop.day_id)
   if (workBegun(stop)) throw new HttpError(400, 'Work has already begun on that site.')
@@ -3215,13 +3283,23 @@ export function addStopOperator(db, stopId, operatorId, machineId = null) {
       })),
       { operatorId, machineId: machineId || null, joinAt: null, releaseAt: null },
     ])
+    if (resolutions.length) {
+      const current = db.prepare('SELECT * FROM stops WHERE id = ?').get(stop.id)
+      applyOverlapResolutions(db, current, resolutions)
+    }
     ensurePlanStart(db, day.id, stop.workflow)
     applyTeamCrew(db, day.id, stop.workflow)
     retimeWorkflow(db, day.id, stop.workflow)
+    applyTeamCrew(db, day.id, stop.workflow)
     afterStopShortened(db, day.id, stop.workflow, stop.id, previousEnd)
+    for (const row of stopsFor(db, day.id, stop.workflow)) syncIncompleteStatus(db, row.id)
     assertNotOnAnotherPlan(db, day.id, stop.workflow, [operatorId])
     const machineMessage = machineConflictMessage(db, day.id)
     if (machineMessage) throw new HttpError(400, machineMessage)
+    const conflicts = operatorConflictsForStop(db, stop.id)
+    if (conflicts.length) {
+      throw new HttpError(409, 'Some operators are busy in that window.', { conflicts })
+    }
     const message = conflictMessage(db, day.id, stop.workflow)
     if (message) throw new HttpError(400, message)
     db.exec('COMMIT')

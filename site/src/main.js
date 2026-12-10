@@ -1056,36 +1056,94 @@ function conflictKey(conflict) {
   return `${conflict.operatorId}:${conflict.otherStopId}`
 }
 
-function conflictStop(stop, conflict) {
-  const rows = conflict.conflicts || []
-  const choices = conflict.choices || {}
-  const body = rows.map((item) => {
+function conflictChoiceCards(rows, choices = {}) {
+  return rows.map((item) => {
     const key = conflictKey(item)
     const chosen = choices[key] || ''
-    const startLabel = item.sameWorkflow
-      ? `Move from ${item.otherSiteName} to this site when this site starts (${clockLabel(item.moveAt)})`
-      : `Move when this starts (same plan only)`
-    const endLabel = item.sameWorkflow
-      ? `Move from ${item.otherSiteName} to this site when ${item.otherSiteName} ends (${clockLabel(item.moveAtOtherEnd || item.otherWindowEnd)})`
-      : `Move when the other site ends (same plan only)`
+    const fullyBusy = item.fullyBusy === true
+      || (item.freeBeforeMinutes === 0 && item.freeAfterMinutes === 0
+        && (item.freeBeforeMinutes != null || item.freeAfterMinutes != null))
+    const canBefore = item.canServeBefore === true
+    const canAfter = item.canServeAfter === true
+      || (item.sameWorkflow && item.freeAfterMinutes > 0 && !fullyBusy)
+    const freeNote = fullyBusy
+      ? ' No free time in this site’s window — moves are blocked.'
+      : (canBefore || canAfter
+        ? ' Free time in this window can be scheduled with a move.'
+        : '')
+    const moveOptions = []
+    if (canBefore) {
+      moveOptions.push(`<label class="choice"><input type="radio" name="action:${esc(key)}" value="serve-before" ${chosen === 'serve-before' ? 'checked' : ''}> Add for free time before ${esc(item.otherSiteName)} (${esc(clockLabel(item.currentWindowStart))}–${esc(clockLabel(item.leaveForOtherAt || item.otherWindowStart))}), then move to ${esc(item.otherSiteName)}</label>`)
+    }
+    if (canAfter) {
+      moveOptions.push(`<label class="choice"><input type="radio" name="action:${esc(key)}" value="serve-after" ${chosen === 'serve-after' || chosen === 'move-other-end' ? 'checked' : ''}> Add for free time after ${esc(item.otherSiteName)} ends (${esc(clockLabel(item.moveAtOtherEnd || item.otherWindowEnd))}–${esc(clockLabel(item.currentWindowEnd))}) — schedule move from ${esc(item.otherSiteName)}</label>`)
+    }
+    if (!fullyBusy && item.sameWorkflow && !canBefore && !canAfter
+      && item.canServeBefore == null && item.canServeAfter == null) {
+      // Legacy same-plan moves when free-portion flags are absent from older payloads.
+      moveOptions.push(`<label class="choice"><input type="radio" name="action:${esc(key)}" value="move" ${chosen === 'move' ? 'checked' : ''}> Move from ${esc(item.otherSiteName)} to this site when this site starts (${esc(clockLabel(item.moveAt))})</label>`)
+      moveOptions.push(`<label class="choice"><input type="radio" name="action:${esc(key)}" value="move-other-end" ${chosen === 'move-other-end' ? 'checked' : ''}> Move from ${esc(item.otherSiteName)} to this site when ${esc(item.otherSiteName)} ends (${esc(clockLabel(item.moveAtOtherEnd || item.otherWindowEnd))})</label>`)
+    }
     return `<fieldset class="conflict-card">
       <legend>${esc(item.operatorLabel)}</legend>
-      <p class="muted">Busy on ${esc(item.otherSiteName)} (${esc(clockLabel(item.otherWindowStart))}–${esc(clockLabel(item.otherWindowEnd))}) while this site is ${esc(clockLabel(item.currentWindowStart))}–${esc(clockLabel(item.currentWindowEnd))}.</p>
+      <p class="muted">Busy on ${esc(item.otherSiteName)} (${esc(clockLabel(item.otherWindowStart))}–${esc(clockLabel(item.otherWindowEnd))}) while this site is ${esc(clockLabel(item.currentWindowStart))}–${esc(clockLabel(item.currentWindowEnd))}.${esc(freeNote)}</p>
       <label class="choice"><input type="radio" name="action:${esc(key)}" value="remove-current" ${chosen === 'remove-current' ? 'checked' : ''}> Remove from <strong>this</strong> site (${esc(item.currentSiteName)})</label>
       <label class="choice"><input type="radio" name="action:${esc(key)}" value="remove-other" ${chosen === 'remove-other' ? 'checked' : ''}> Remove from <strong>${esc(item.otherSiteName)}</strong></label>
-      <label class="choice"><input type="radio" name="action:${esc(key)}" value="move" ${chosen === 'move' ? 'checked' : ''} ${item.sameWorkflow ? '' : 'disabled'}> ${esc(startLabel)}</label>
-      <label class="choice"><input type="radio" name="action:${esc(key)}" value="move-other-end" ${chosen === 'move-other-end' ? 'checked' : ''} ${item.sameWorkflow ? '' : 'disabled'}> ${esc(endLabel)}</label>
+      ${moveOptions.join('')}
     </fieldset>`
   }).join('')
+}
+
+function buildConflictResolutions(conflict, data) {
+  const resolutions = []
+  for (const item of conflict.conflicts || []) {
+    const key = conflictKey(item)
+    const action = data[`action:${key}`]
+    if (!action) return { error: `Choose what to do with ${item.operatorLabel}.` }
+    const moveActions = new Set(['move', 'move-other-end', 'serve-after', 'serve-before'])
+    if (moveActions.has(action) && !item.sameWorkflow) {
+      return { error: `${item.operatorLabel}: move only works on the same plan. Remove them from one site instead.` }
+    }
+    if (moveActions.has(action) && item.fullyBusy) {
+      return { error: `${item.operatorLabel}: no free time in this window to schedule a move.` }
+    }
+    if (action === 'serve-before' && item.canServeBefore === false) {
+      return { error: `${item.operatorLabel}: no free time before the other site.` }
+    }
+    if ((action === 'serve-after' || action === 'move-other-end') && item.canServeAfter === false) {
+      return { error: `${item.operatorLabel}: no free time after the other site.` }
+    }
+    const normalized = action === 'serve-after' ? 'serve-after' : action
+    resolutions.push({
+      operatorId: item.operatorId,
+      otherStopId: item.otherStopId,
+      action: normalized,
+      at: normalized === 'serve-before'
+        ? (item.leaveForOtherAt || item.otherWindowStart)
+        : (normalized === 'serve-after' || normalized === 'move-other-end'
+          ? (item.moveAtOtherEnd || item.otherWindowEnd)
+          : item.moveAt),
+    })
+  }
+  return { resolutions }
+}
+
+function conflictStop(stop, conflict) {
+  const rows = conflict.conflicts || []
+  const body = conflictChoiceCards(rows, conflict.choices || {})
+  const submitLabel = conflict.kind === 'add-crew' ? 'Apply and add operator' : 'Apply and save'
+  const backLabel = conflict.kind === 'add-crew' ? 'Cancel' : 'Back to editing'
   return screen({
     kicker: 'Busy operators',
     title: stop.siteName,
-    lede: 'Choose how to free each operator, then apply and save.',
+    lede: conflict.kind === 'add-crew'
+      ? 'That operator is busy. Choose a free-portion move or remove them from a site.'
+      : 'Choose how to free each operator, then apply and save.',
     body: `<form class="stack plan-stop-form" data-form="resolve-plan-conflict">
         <div class="plan-stop-body stack">${body || '<p class="banner">No conflicts left.</p>'}</div>
         <div class="plan-stop-footer">
-          <button class="back wide" type="button" data-act="cancel-plan-conflict">Back to editing</button>
-          <button class="primary" type="submit">Apply and save</button>
+          <button class="back wide" type="button" data-act="cancel-plan-conflict">${esc(backLabel)}</button>
+          <button class="primary" type="submit">${esc(submitLabel)}</button>
         </div>
       </form>`,
   })
@@ -1411,30 +1469,11 @@ function draftConflictStep(workflow) {
     go(`#/wizard/${workflow}/operators`)
     return ''
   }
-  const rows = conflict.conflicts || []
-  const choices = conflict.choices || {}
-  const body = rows.map((item) => {
-    const key = conflictKey(item)
-    const chosen = choices[key] || ''
-    const startLabel = item.sameWorkflow
-      ? `Move from ${item.otherSiteName} to this site when this site starts (${clockLabel(item.moveAt)})`
-      : `Move when this starts (same plan only)`
-    const endLabel = item.sameWorkflow
-      ? `Move from ${item.otherSiteName} to this site when ${item.otherSiteName} ends (${clockLabel(item.moveAtOtherEnd || item.otherWindowEnd)})`
-      : `Move when the other site ends (same plan only)`
-    return `<fieldset class="conflict-card">
-      <legend>${esc(item.operatorLabel)}</legend>
-      <p class="muted">Busy on ${esc(item.otherSiteName)} (${esc(clockLabel(item.otherWindowStart))}–${esc(clockLabel(item.otherWindowEnd))}) while this site is ${esc(clockLabel(item.currentWindowStart))}–${esc(clockLabel(item.currentWindowEnd))}.</p>
-      <label class="choice"><input type="radio" name="action:${esc(key)}" value="remove-current" ${chosen === 'remove-current' ? 'checked' : ''}> Remove from <strong>this</strong> site (${esc(item.currentSiteName)})</label>
-      <label class="choice"><input type="radio" name="action:${esc(key)}" value="remove-other" ${chosen === 'remove-other' ? 'checked' : ''}> Remove from <strong>${esc(item.otherSiteName)}</strong></label>
-      <label class="choice"><input type="radio" name="action:${esc(key)}" value="move" ${chosen === 'move' ? 'checked' : ''} ${item.sameWorkflow ? '' : 'disabled'}> ${esc(startLabel)}</label>
-      <label class="choice"><input type="radio" name="action:${esc(key)}" value="move-other-end" ${chosen === 'move-other-end' ? 'checked' : ''} ${item.sameWorkflow ? '' : 'disabled'}> ${esc(endLabel)}</label>
-    </fieldset>`
-  }).join('')
+  const body = conflictChoiceCards(conflict.conflicts || [], conflict.choices || {})
   return screen({
     kicker: 'Busy operators',
     title: conflict.siteName || 'Add to Plan',
-    lede: 'Choose how to free each operator, then apply and add the site.',
+    lede: 'Choose how to free each operator (or schedule free-portion moves), then apply and add the site.',
     back: `#/wizard/${workflow}/operators`,
     body: `<form class="stack" data-form="resolve-draft-conflict">
         <div class="stack">${body || '<p class="banner">No conflicts left.</p>'}</div>
@@ -2543,10 +2582,27 @@ const actions = {
     document.querySelector('.add-operator-dialog')?.close()
   },
   async 'add-operator'(button) {
-    const result = await api(`/api/stops/${button.dataset.stop}/add-crew`, {
+    const stopId = button.dataset.stop
+    const operatorId = button.dataset.id
+    const result = await api(`/api/stops/${stopId}/add-crew`, {
       method: 'POST',
-      body: { operatorId: button.dataset.id },
+      body: { operatorId },
     })
+    if (result.status === 409 && Array.isArray(result.payload.conflicts)) {
+      document.querySelector('.add-operator-dialog')?.close()
+      const stop = (state.plan?.stops || []).find((row) => row.id === stopId)
+      state.error = ''
+      state.planConflict = {
+        stopId,
+        kind: 'add-crew',
+        workflow: stop?.workflow || state.route?.workflow,
+        pending: { operatorId },
+        conflicts: result.payload.conflicts,
+        choices: {},
+      }
+      go(`#/stop/${stopId}`)
+      return
+    }
     if (result.status !== 200) return fail(result.payload.error)
     document.querySelector('.add-operator-dialog')?.close()
     state.plan = result.payload
@@ -2783,24 +2839,11 @@ const actions = {
   async 'resolve-draft-conflict'(data) {
     const conflict = state.draftConflict
     if (!conflict?.pending) return fail('Nothing to resolve.')
-    const resolutions = []
-    for (const item of conflict.conflicts || []) {
-      const key = conflictKey(item)
-      const action = data[`action:${key}`]
-      if (!action) return fail(`Choose what to do with ${item.operatorLabel}.`)
-      if ((action === 'move' || action === 'move-other-end') && !item.sameWorkflow) {
-        return fail(`${item.operatorLabel}: move only works on the same plan. Remove them from one site instead.`)
-      }
-      resolutions.push({
-        operatorId: item.operatorId,
-        otherStopId: item.otherStopId,
-        action,
-        at: action === 'move-other-end' ? (item.moveAtOtherEnd || item.otherWindowEnd) : item.moveAt,
-      })
-    }
+    const built = buildConflictResolutions(conflict, data)
+    if (built.error) return fail(built.error)
     const result = await api('/api/stops', {
       method: 'POST',
-      body: { ...conflict.pending, resolutions },
+      body: { ...conflict.pending, resolutions: built.resolutions },
     })
     if (result.status === 409 && Array.isArray(result.payload.conflicts)) {
       state.draftConflict = {
@@ -2993,24 +3036,34 @@ const actions = {
   async 'resolve-plan-conflict'(data) {
     const conflict = state.planConflict
     if (!conflict?.pending) return fail('Nothing to resolve.')
-    const resolutions = []
-    for (const item of conflict.conflicts || []) {
-      const key = conflictKey(item)
-      const action = data[`action:${key}`]
-      if (!action) return fail(`Choose what to do with ${item.operatorLabel}.`)
-      if ((action === 'move' || action === 'move-other-end') && !item.sameWorkflow) {
-        return fail(`${item.operatorLabel}: move only works on the same plan. Remove them from one site instead.`)
-      }
-      resolutions.push({
-        operatorId: item.operatorId,
-        otherStopId: item.otherStopId,
-        action,
-        at: action === 'move-other-end' ? (item.moveAtOtherEnd || item.otherWindowEnd) : item.moveAt,
+    const built = buildConflictResolutions(conflict, data)
+    if (built.error) return fail(built.error)
+    if (conflict.kind === 'add-crew') {
+      const result = await api(`/api/stops/${conflict.stopId}/add-crew`, {
+        method: 'POST',
+        body: { ...conflict.pending, resolutions: built.resolutions },
       })
+      if (result.status === 409 && Array.isArray(result.payload.conflicts)) {
+        state.planConflict = {
+          ...conflict,
+          conflicts: result.payload.conflicts,
+          choices: {},
+        }
+        state.error = ''
+        draw()
+        return
+      }
+      if (result.status !== 200) return fail(result.payload.error)
+      state.plan = result.payload
+      state.catalog = null
+      state.editorKey = ''
+      state.planConflict = null
+      go(`#/stop/${conflict.stopId}`, 'Operator added.')
+      return
     }
     const stopResult = await api(`/api/stops/${conflict.stopId}`, {
       method: 'PATCH',
-      body: { ...conflict.pending, resolutions },
+      body: { ...conflict.pending, resolutions: built.resolutions },
     })
     if (stopResult.status === 409 && Array.isArray(stopResult.payload.conflicts)) {
       state.planConflict = {

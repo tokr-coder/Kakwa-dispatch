@@ -216,7 +216,9 @@ async function route(db, method, url, body, user, token, secure = false) {
   const stopRemoveCrew = path.match(/^\/api\/stops\/([^/]+)\/remove-crew$/)
   if (method === 'POST' && stopRemoveCrew) return { body: removeStopOperator(db, stopRemoveCrew[1], body.operatorId) }
   const stopAddCrew = path.match(/^\/api\/stops\/([^/]+)\/add-crew$/)
-  if (method === 'POST' && stopAddCrew) return { body: addStopOperator(db, stopAddCrew[1], body.operatorId, body.machineId) }
+  if (method === 'POST' && stopAddCrew) {
+    return { body: addStopOperator(db, stopAddCrew[1], body.operatorId, body.machineId, body.resolutions || []) }
+  }
   const stopReturn = path.match(/^\/api\/stops\/([^/]+)\/return$/)
   if (method === 'POST' && stopReturn) return { body: scheduleReturn(db, stopReturn[1]) }
   const stopNote = path.match(/^\/api\/stops\/([^/]+)\/note$/)
