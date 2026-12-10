@@ -567,6 +567,11 @@ body.signed-in .menu-btn { display: inline-flex; }
   font-weight: 400;
   width: 100%;
 }
+.field input[readonly] {
+  background: color-mix(in srgb, var(--panel) 82%, var(--line));
+  color: var(--muted);
+  cursor: default;
+}
 .field textarea { min-height: 96px; }
 textarea.log { white-space: pre-wrap; overflow-wrap: anywhere; font-weight: 400; resize: vertical; }
 .row { display: flex; gap: 8px; }

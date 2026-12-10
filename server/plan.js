@@ -1,15 +1,17 @@
 import { randomUUID } from 'node:crypto'
 import webpush from 'web-push'
-import { scaledWallMinutes } from '../shared/timeline.js'
+import { scaledWallMinutes, wallEndFromEvents } from '../shared/timeline.js'
 import { HttpError } from './errors.js'
 import { hashPassword } from './passwords.js'
 import {
+  crewEvents,
   inheritOperatorIds,
   movesFor,
   parseMoveTime,
   publicMoves,
   recalcStopAfterCrewChange,
   retimeByCrew,
+  starterSeats,
   writeStopCrew,
 } from './schedule.js'
 import { addDays, edmontonStamp, formatTime, hoursBetween, labelClock, labelTime, nowIso, parseTime, shiftMinute, shiftOrigin, zonedDate, zonedMinutes } from './time.js'
@@ -516,7 +518,13 @@ export function publicStop(db, stop, settings = getSettings(db)) {
     windowLabel: `${labelTime(stop.window_start)}–${labelTime(stop.window_end)}`,
     windowStartMinute: stop.window_start,
     windowEndMinute: stop.window_end,
-    baseMinutes: stop.base_minutes != null ? stop.base_minutes : Math.max(0, stop.window_end - stop.window_start),
+    baseMinutes: stop.base_minutes != null && stop.base_minutes > 0
+      ? stop.base_minutes
+      : (knownDuration(stop.workflow, site, {
+        load: stop.load_minutes,
+        travel: stop.travel_minutes,
+        unload: stop.unload_minutes,
+      }) || Math.max(0, stop.window_end - stop.window_start)),
     releaseAt: formatTime(stop.release_at),
     releaseLabel: stop.release_at == null ? '' : labelTime(stop.release_at),
     status: stop.status,
@@ -847,29 +855,26 @@ export function updateStop(db, id, input) {
     }
   }
   const submittedStart = parseTime(input.windowStart)
-  const submittedEnd = parseTime(input.windowEnd)
   const submittedBase = input.baseMinutes == null || input.baseMinutes === '' ? null : Number(input.baseMinutes)
-  const starters = crewFor(db, existing.id).filter((seat) => seat.join_at == null)
-  const crewCount = Math.max(1, starters.length || 1)
+  const seats = crewFor(db, existing.id)
+  const starters = starterSeats(seats)
   const start = submittedStart != null ? submittedStart : existing.window_start
   let base = knownDuration(workflow.id, site, { load, travel, unload })
+  if (existing.base_minutes != null && existing.base_minutes > 0) base = existing.base_minutes
   if (Number.isFinite(submittedBase) && submittedBase > 0) base = Math.round(submittedBase)
-  let wall = scaledWallMinutes(base, crewCount)
-  if (submittedEnd != null) {
-    if (submittedEnd <= start) throw new HttpError(400, 'The end time has to be after the start.')
-    wall = submittedEnd - start
-    base = wall * crewCount
-  }
-  if (wall <= 0 || base <= 0) throw new HttpError(400, 'The end time has to be after the start.')
+  // Wall end is derived from single-operator base + crew over time. Never rewrite base from an end clock.
+  const end = wallEndFromEvents(base, start, Math.max(1, starters.length || 1), crewEvents(seats, start))
+  const wall = end - start
+  if (wall <= 0 || !(base > 0)) throw new HttpError(400, 'The end time has to be after the start.')
   const releaseAt = input.releaseAt ? parseTime(input.releaseAt) : null
   if (input.releaseAt && releaseAt == null) throw new HttpError(400, 'Enter the leave time as HH:MM.')
-  const pinStart = submittedStart != null || submittedEnd != null || submittedBase != null || existing.fixed_start != null
+  const pinStart = submittedStart != null || submittedBase != null || existing.fixed_start != null
   const fixedStart = pinStart ? start : null
   const resolutions = Array.isArray(input.resolutions) ? input.resolutions : []
   db.exec('BEGIN')
   try {
     db.prepare(`UPDATE stops SET from_site_id = ?, window_start = ?, window_end = ?, release_at = ?, base_minutes = ?, fixed_start = ?, travel_minutes = ?, load_minutes = ?, unload_minutes = ? WHERE id = ?`).run(
-      null, start, start + wall, releaseAt, base, fixedStart, travel, load, unload, existing.id,
+      null, start, end, releaseAt, base, fixedStart, travel, load, unload, existing.id,
     )
     const first = stopsFor(db, day.id, existing.workflow)[0]
     if (first?.id === existing.id) writePlanStart(db, day.id, existing.workflow, start)

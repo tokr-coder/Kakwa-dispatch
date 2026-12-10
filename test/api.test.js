@@ -1355,7 +1355,7 @@ test('each operator starts the shift, and a plan change keeps the machine they a
   assert.notEqual(after.payload.shiftStep.step, 'machine')
 })
 
-test('a custom end stays put when another operator is added, and a return keeps only the time left', async () => {
+test('a custom single-op duration keeps its base when another operator is added, and a return keeps only the time left', async () => {
   const api = client()
   await api('/api/auth/login', { method: 'POST', body: { email: 'dispatcher@kakwa.example', password: 'spruce-day-shift' } })
   const date = addDays(today, 59)
@@ -1363,7 +1363,7 @@ test('a custom end stays put when another operator is added, and a return keeps 
     date, workflow: 'pushing', siteId: 'site-northgate', operatorIds: ['op-3'], releaseAt: '06:00',
   } })
   assert.equal(added.status, 200, added.payload.error)
-  const timed = await api('/api/stops/' + added.payload.stop.id, { method: 'PATCH', body: { windowEnd: '06:30', releaseAt: '06:00' } })
+  const timed = await api('/api/stops/' + added.payload.stop.id, { method: 'PATCH', body: { baseMinutes: 90, releaseAt: '06:00' } })
   assert.equal(timed.status, 200, timed.payload.error)
   assert.equal(timed.payload.stop.windowEnd, '06:30')
   assert.equal(timed.payload.stop.baseMinutes, 90)
@@ -1371,9 +1371,13 @@ test('a custom end stays put when another operator is added, and a return keeps 
   assert.equal(crew.status, 200, crew.payload.error)
   const kept = crew.payload.stops.find((stop) => stop.id === added.payload.stop.id)
   assert.equal(kept.crew.length, 2)
+  assert.equal(kept.baseMinutes, 90)
   assert.equal(kept.windowEnd, '05:45')
-  const released = await api('/api/stops/' + added.payload.stop.id, { method: 'PATCH', body: { windowEnd: '06:30', releaseAt: '06:00' } })
+  // Leave must be inside the crew-scaled wall (05:45), not the old single-op end.
+  const released = await api('/api/stops/' + added.payload.stop.id, { method: 'PATCH', body: { baseMinutes: 90, releaseAt: '05:30' } })
   assert.equal(released.status, 200, released.payload.error)
+  assert.equal(released.payload.stop.baseMinutes, 90)
+  assert.equal(released.payload.stop.releaseAt, '05:30')
   const back = await api('/api/stops/' + added.payload.stop.id + '/return', { method: 'POST', body: {} })
   assert.equal(back.status, 200, back.payload.error)
   const again = back.payload.stops.find((stop) => stop.isReturn)
@@ -2143,7 +2147,7 @@ test('dispatcher can edit site start and duration on the plan', async () => {
     assert.equal(next.status, 200, next.payload.error)
     assert.equal(next.payload.stop.windowStart, '07:00')
     const moved = await api(`/api/stops/${first.payload.stop.id}`, { method: 'PATCH', body: {
-      windowStart: '05:30', windowEnd: '06:30',
+      windowStart: '05:30', baseMinutes: 60,
     } })
     assert.equal(moved.status, 200, moved.payload.error)
     assert.equal(moved.payload.stop.windowStart, '05:30')
@@ -2158,7 +2162,7 @@ test('dispatcher can edit site start and duration on the plan', async () => {
     assert.equal(head.windowEnd, '06:30')
     assert.equal(tail.windowStart, '06:30')
     const shorter = await api(`/api/stops/${first.payload.stop.id}`, { method: 'PATCH', body: {
-      windowStart: '05:30', windowEnd: '06:00',
+      windowStart: '05:30', baseMinutes: 30,
     } })
     assert.equal(shorter.status, 200, shorter.payload.error)
     assert.equal(shorter.payload.stop.windowEnd, '06:00')
@@ -2166,9 +2170,87 @@ test('dispatcher can edit site start and duration on the plan', async () => {
     const after = await api(`/api/plan?date=${date}`)
     const follow = after.payload.stops.find((stop) => stop.id === next.payload.stop.id)
     assert.equal(follow.windowStart, '06:00')
+    // Sending an end clock alone must not rewrite single-operator base.
+    const ignoredEnd = await api(`/api/stops/${first.payload.stop.id}`, { method: 'PATCH', body: {
+      windowStart: '05:30', windowEnd: '08:00',
+    } })
+    assert.equal(ignoredEnd.status, 200, ignoredEnd.payload.error)
+    assert.equal(ignoredEnd.payload.stop.baseMinutes, 30)
+    assert.equal(ignoredEnd.payload.stop.windowEnd, '06:00')
   } finally {
     await api('/api/sites/site-northgate', { method: 'PATCH', body: north })
     await api('/api/sites/site-cedar', { method: 'PATCH', body: cedar })
+  }
+})
+
+test('adding crew shortens wall end without inflating single-operator base', async () => {
+  const api = client()
+  await api('/api/auth/login', { method: 'POST', body: { email: 'dispatcher@kakwa.example', password: 'spruce-day-shift' } })
+  const catalog = await api('/api/catalog')
+  const cedar = catalog.payload.sites.find((site) => site.id === 'site-cedar')
+  const horizon = catalog.payload.sites.find((site) => site.id === 'site-horizon')
+  try {
+    assert.equal((await api('/api/sites/site-cedar', { method: 'PATCH', body: { ...cedar, pushMinutes: 360 } })).status, 200)
+    assert.equal((await api('/api/sites/site-horizon', { method: 'PATCH', body: { ...horizon, pushMinutes: 60 } })).status, 200)
+    const date = addDays(today, 82)
+    assert.equal((await api('/api/plan/start', { method: 'POST', body: { date, workflow: 'pushing', start: '12:00' } })).status, 200)
+    const clinic = await api('/api/stops', { method: 'POST', body: {
+      date, workflow: 'pushing', siteId: 'site-cedar', operatorIds: ['op-1', 'op-2'],
+    } })
+    assert.equal(clinic.status, 200, clinic.payload.error)
+    assert.equal(clinic.payload.stop.baseMinutes, 360)
+    assert.equal(clinic.payload.stop.windowStart, '12:00')
+    assert.equal(clinic.payload.stop.windowEnd, '15:00')
+    const side = await api('/api/stops', { method: 'POST', body: {
+      date, workflow: 'pushing', siteId: 'site-horizon', operatorIds: ['op-3'],
+    } })
+    assert.equal(side.status, 200, side.payload.error)
+    const joined = await api(`/api/stops/${side.payload.stop.id}/move-crew`, { method: 'POST', body: {
+      operatorId: 'op-3', at: '13:00', toStopId: clinic.payload.stop.id,
+    } })
+    assert.equal(joined.status, 200, joined.payload.error)
+    const withJoin = joined.payload.stops.find((stop) => stop.id === clinic.payload.stop.id)
+    assert.equal(withJoin.baseMinutes, 360)
+    // 2 ops 12:00–13:00 (120 done), then 3 ops finish 240 → 14:20
+    assert.equal(withJoin.windowEnd, '14:20')
+    const addThird = await api(`/api/stops/${clinic.payload.stop.id}/add-crew`, {
+      method: 'POST', body: { operatorId: 'op-4' },
+    })
+    assert.equal(addThird.status, 200, addThird.payload.error)
+    let stop = addThird.payload.stops.find((item) => item.id === clinic.payload.stop.id)
+    assert.equal(stop.baseMinutes, 360)
+    assert.ok(stop.windowEnd < '14:20', `wall should shorten after add, got ${stop.windowEnd}`)
+    const endAfterThird = stop.windowEnd
+    const addFourth = await api(`/api/stops/${clinic.payload.stop.id}/add-crew`, {
+      method: 'POST', body: { operatorId: 'op-5' },
+    })
+    assert.equal(addFourth.status, 200, addFourth.payload.error)
+    stop = addFourth.payload.stops.find((item) => item.id === clinic.payload.stop.id)
+    assert.equal(stop.baseMinutes, 360)
+    assert.ok(stop.windowEnd <= endAfterThird, `wall should not lengthen after second add, got ${stop.windowEnd}`)
+    // Re-saving without a new base must keep single-op hours stable (old bug: end×crew rewrote base).
+    const resaved = await api(`/api/stops/${clinic.payload.stop.id}`, { method: 'PATCH', body: {
+      windowStart: '12:00', windowEnd: stop.windowEnd,
+    } })
+    assert.equal(resaved.status, 200, resaved.payload.error)
+    assert.equal(resaved.payload.stop.baseMinutes, 360)
+    assert.equal(resaved.payload.stop.windowEnd, stop.windowEnd)
+    const removed = await api(`/api/stops/${clinic.payload.stop.id}/remove-crew`, {
+      method: 'POST', body: { operatorId: 'op-5' },
+    })
+    assert.equal(removed.status, 200, removed.payload.error)
+    stop = removed.payload.stops.find((item) => item.id === clinic.payload.stop.id)
+    assert.equal(stop.baseMinutes, 360)
+    const removedAgain = await api(`/api/stops/${clinic.payload.stop.id}/remove-crew`, {
+      method: 'POST', body: { operatorId: 'op-4' },
+    })
+    assert.equal(removedAgain.status, 200, removedAgain.payload.error)
+    stop = removedAgain.payload.stops.find((item) => item.id === clinic.payload.stop.id)
+    assert.equal(stop.baseMinutes, 360)
+    assert.equal(stop.windowEnd, '14:20')
+  } finally {
+    await api('/api/sites/site-cedar', { method: 'PATCH', body: cedar })
+    await api('/api/sites/site-horizon', { method: 'PATCH', body: horizon })
   }
 })
 

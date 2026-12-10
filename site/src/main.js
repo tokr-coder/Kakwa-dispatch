@@ -6,6 +6,7 @@ import {
   destinationOrder,
   hourSpine,
   scaledWallMinutes,
+  wallEndFromEvents,
 } from '../../shared/timeline.js'
 
 const TIMELINE_PX_PER_MIN = 1.25
@@ -1090,12 +1091,34 @@ function conflictStop(stop, conflict) {
   })
 }
 
+function crewEventsFromSeats(crew, startMinute) {
+  const events = []
+  for (const seat of crew || []) {
+    const join = minutesOf(seat.joinAt)
+    const leave = minutesOf(seat.releaseAt)
+    if (Number.isFinite(join) && join > startMinute) events.push({ at: join, delta: 1 })
+    if (Number.isFinite(leave) && leave > startMinute) events.push({ at: leave, delta: -1 })
+  }
+  return events
+}
+
+function planWallEnd(baseMinutes, startMinute, starterCount, events) {
+  if (!Number.isFinite(startMinute) || !(baseMinutes > 0)) return null
+  return wallEndFromEvents(baseMinutes, startMinute, Math.max(1, starterCount || 1), events || [])
+}
+
 async function planningStop(stop, plan) {
   const catalog = await ensureCatalog()
   const site = catalog.sites.find((item) => item.id === stop.siteId)
-  const crewCount = Math.max(1, (stop.crew || []).filter((seat) => !seat.joining).length || 1)
-  const baseMinutes = stop.baseMinutes || durationBetween(stop.windowStart, stop.windowEnd) * crewCount
-  const wallMinutes = scaledWallMinutes(baseMinutes, crewCount)
+  const starters = (stop.crew || []).filter((seat) => !seat.joining)
+  const crewCount = Math.max(1, starters.length || 1)
+  const startMinute = stop.windowStartMinute ?? minutesOf(stop.windowStart)
+  const baseMinutes = stop.baseMinutes > 0
+    ? stop.baseMinutes
+    : (site?.pushMinutes || site?.sandMinutes || site?.haulMinutes || durationBetween(stop.windowStart, stop.windowEnd) || 60)
+  const events = crewEventsFromSeats(stop.crew, startMinute)
+  const wallEnd = planWallEnd(baseMinutes, startMinute, crewCount, events)
+  const wallMinutes = Number.isFinite(wallEnd) ? wallEnd - startMinute : scaledWallMinutes(baseMinutes, crewCount)
   if (state.editorKey !== `plan:${stop.id}`) {
     state.editorKey = `plan:${stop.id}`
     state.form = {
@@ -1116,7 +1139,7 @@ async function planningStop(stop, plan) {
       sandTag: site?.sandTag || 'automatic',
       haulTag: site?.haulTag || 'off',
       planStart: stop.windowStart,
-      planEnd: stop.windowEnd,
+      planEnd: stop.windowEnd || (Number.isFinite(wallEnd) ? formatMinutes(wallEnd) : ''),
       planHours: hoursFromMinutes(baseMinutes),
       planRelease: stop.releaseAt || '',
       fromSiteId: stop.fromSiteId || '',
@@ -1136,22 +1159,27 @@ async function planningStop(stop, plan) {
   const prevLocked = index > 0 && siblings[index - 1].startedAt
   const nextLocked = index >= 0 && index < siblings.length - 1 && siblings[index + 1].startedAt
   const baseHours = form.planHours || hoursFromMinutes(baseMinutes)
-  const wallHours = hoursFromMinutes(
-    scaledWallMinutes(minutesFromHours(baseHours) || baseMinutes, crewCount) || wallMinutes,
-  )
+  const liveBase = minutesFromHours(baseHours) || baseMinutes
+  const liveStart = minutesOf(form.planStart || stop.windowStart)
+  const liveEnd = planWallEnd(liveBase, liveStart, crewCount, events)
+  const liveWall = Number.isFinite(liveEnd) && Number.isFinite(liveStart)
+    ? liveEnd - liveStart
+    : scaledWallMinutes(liveBase, crewCount) || wallMinutes
+  const wallHours = hoursFromMinutes(liveWall)
+  const endDisplay = form.planEnd || stop.windowEnd || (Number.isFinite(liveEnd) ? formatMinutes(liveEnd) : '')
   return screen({
     kicker: 'Planning',
     title: stop.siteName,
     lede: plan.day?.triggerResult ? 'Work has not begun. You can still change this site.' : 'The day has not started. You are editing the plan.',
     body: `<p class="mode mode-plan">Planning</p>
-      <form class="stack plan-stop-form" data-form="save-plan-stop">
+      <form class="stack plan-stop-form" data-form="save-plan-stop" data-crew-events="${esc(JSON.stringify(events))}">
         <div class="plan-stop-body stack">
           <input type="hidden" name="stopId" value="${stop.id}">
           <input type="hidden" name="siteId" value="${stop.siteId}">
           <input type="hidden" name="workflow" value="${stop.workflow}">
           <p class="kicker">This step</p>
           <label class="field"><span>Start</span><input name="planStart" type="time" data-plan="start" required value="${esc(form.planStart || stop.windowStart)}"></label>
-          <label class="field"><span>End</span><input name="planEnd" type="time" data-plan="end" required value="${esc(form.planEnd || stop.windowEnd)}"></label>
+          <label class="field"><span>End</span><input name="planEnd" type="time" data-plan="end" readonly tabindex="-1" value="${esc(endDisplay)}"></label>
           <label class="field"><span>Duration, single operator, hours</span><input name="planHours" type="number" min="0.25" step="0.25" data-plan="duration" required value="${esc(baseHours)}"></label>
           <p class="muted" data-plan-helper>${crewCount} operator${crewCount === 1 ? '' : 's'} · timeline duration ${esc(formatHoursLabel(wallHours))}</p>
           <input type="hidden" name="crewCount" value="${crewCount}">
@@ -1766,23 +1794,23 @@ function syncPlanWindow(input) {
   const duration = form.querySelector('[data-plan="duration"]')
   const end = form.querySelector('[data-plan="end"]')
   if (!start || !duration || !end) return
+  // End is display-only. Editing it must never rewrite single-operator duration.
+  if (input.dataset.plan === 'end') return
   const startMin = minutesOf(start.value)
   if (!Number.isFinite(startMin)) return
   const crewCount = Math.max(1, Number(form.querySelector('[name="crewCount"]')?.value) || 1)
-  let baseMinutes = minutesFromHours(duration.value)
-  if (input.dataset.plan === 'end') {
-    const endMin = minutesOf(end.value)
-    if (!Number.isFinite(endMin)) return
-    let wall = endMin - startMin
-    if (wall <= 0) wall += 24 * 60
-    baseMinutes = wall * crewCount
-    duration.value = hoursFromMinutes(baseMinutes)
-  } else if (baseMinutes != null) {
-    const wall = scaledWallMinutes(baseMinutes, crewCount)
-    end.value = formatMinutes(startMin + wall)
+  const baseMinutes = minutesFromHours(duration.value)
+  if (baseMinutes == null) return
+  let events = []
+  try {
+    events = JSON.parse(form.dataset.crewEvents || '[]')
+  } catch {
+    events = []
   }
-  const wallMinutes = durationBetween(start.value, end.value) || scaledWallMinutes(baseMinutes || 0, crewCount)
-  updatePlanHelper(form, wallMinutes, crewCount)
+  const endMin = planWallEnd(baseMinutes, startMin, crewCount, events)
+  const wall = Number.isFinite(endMin) ? endMin - startMin : scaledWallMinutes(baseMinutes, crewCount)
+  end.value = formatMinutes(startMin + wall)
+  updatePlanHelper(form, wall, crewCount)
   const workflow = form.querySelector('[name="workflowKey"]')?.value
     || form.querySelector('[name="workflow"]')?.value
   const siteField = {
@@ -1808,8 +1836,17 @@ function syncSiteBaseToPlan(input) {
   const crewCount = Math.max(1, Number(form.querySelector('[name="crewCount"]')?.value) || 1)
   if (baseMinutes == null) return
   duration.value = hoursFromMinutes(baseMinutes)
-  const wall = scaledWallMinutes(baseMinutes, crewCount)
   const startMin = minutesOf(start.value)
+  let events = []
+  try {
+    events = JSON.parse(form.dataset.crewEvents || '[]')
+  } catch {
+    events = []
+  }
+  const endMin = planWallEnd(baseMinutes, startMin, crewCount, events)
+  const wall = Number.isFinite(endMin) && Number.isFinite(startMin)
+    ? endMin - startMin
+    : scaledWallMinutes(baseMinutes, crewCount)
   if (Number.isFinite(startMin)) end.value = formatMinutes(startMin + wall)
   updatePlanHelper(form, wall, crewCount)
   captureForm()
@@ -2873,15 +2910,12 @@ const actions = {
     const sandMinutes = minutesFromHours(data.sandHours)
     const haulMinutes = minutesFromHours(data.haulHours)
     const workflow = data.workflow || data.workflowKey
-    const crewCount = Math.max(1, Number(data.crewCount) || 1)
     let baseMinutes = minutesFromHours(data.planHours)
     if (baseMinutes == null) {
       const named = { pushing: pushMinutes, sanding: sandMinutes, hauling: haulMinutes }[workflow]
-      baseMinutes = named || durationBetween(data.planStart, data.planEnd) * crewCount
+      baseMinutes = named
     }
-    const wallMinutes = scaledWallMinutes(baseMinutes, crewCount)
-    const startMin = minutesOf(data.planStart)
-    const planEnd = data.planEnd || (Number.isFinite(startMin) ? formatMinutes(startMin + wallMinutes) : '')
+    if (baseMinutes == null || !(baseMinutes > 0)) return fail('Enter the single-operator duration in hours.')
     const siteBody = {
       name: data.name,
       address: data.address,
@@ -2907,9 +2941,9 @@ const actions = {
       body: siteBody,
     })
     if (siteResult.status !== 200) return fail(siteResult.payload.error)
+    // Server derives wall end from base + crew over time. Do not send an end clock that can rewrite base.
     const stopBody = {
       windowStart: data.planStart,
-      windowEnd: planEnd,
       baseMinutes,
       releaseAt: data.planRelease || '',
       travelMinutes: Number(data.travelMinutes),
